@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -28,7 +29,8 @@ namespace DeskNotes
         readonly DispatcherTimer undoTimeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
         readonly StackPanel rows = new StackPanel();
         readonly ScrollViewer scroll = new ScrollViewer();
-        readonly Border paper = new Border(), header = new Border(), footer = new Border();
+        readonly Grid backdrop = new Grid { IsHitTestVisible = false };
+        readonly Border paper = new Border(), tint = new Border(), header = new Border(), footer = new Border();
         readonly TextBlock caption = new TextBlock(), placeholder = new TextBlock();
         readonly TextBox editor = Field(), add = Field();
         readonly Button undo = Flat("撤销",14), retry = Flat("未保存 · 点此重试",13);
@@ -104,14 +106,22 @@ namespace DeskNotes
             var shadow = new Border { Background = Brushes.White, CornerRadius = new CornerRadius(13),
                 Effect = new DropShadowEffect { BlurRadius = 18, ShadowDepth = 4, Direction = 270,
                     Opacity = .22, Color = Color.FromRgb(7,29,51) } };
-            outer.Children.Add(shadow);
+            // Fade the paper and its shadow together. Text, focus indicators and
+            // controls stay opaque even when the wallpaper shows through.
+            outer.Children.Add(backdrop);
+            backdrop.Children.Add(shadow);
             paper.CornerRadius = new CornerRadius(13);
             paper.BorderBrush = Paint("#35102736");
             paper.BorderThickness = new Thickness(1);
-            outer.Children.Add(paper);
-            var body = new DockPanel();
-            paper.Child = body;
+            backdrop.Children.Add(paper);
+            backdrop.Opacity = 1 - Note.Transparency / 100.0;
+            var body = new DockPanel { Margin = new Thickness(1), Background = Brushes.Transparent };
+            outer.Children.Add(body);
             BuildHeader();
+            tint.Height = header.Height;
+            tint.CornerRadius = header.CornerRadius;
+            tint.VerticalAlignment = VerticalAlignment.Top;
+            paper.Child = tint;
             DockPanel.SetDock(header,Dock.Top);
             body.Children.Add(header);
             BuildFooter();
@@ -140,7 +150,7 @@ namespace DeskNotes
             PreviewKeyDown += (s,e) => {
                 if (e.Key == Key.F2) { Rename(); e.Handled = true; }
                 else if (e.Key == Key.N && Keyboard.Modifiers == ModifierKeys.Control)
-                { board.Add(); e.Handled = true; }
+                { NewNote(); e.Handled = true; }
             };
         }
 
@@ -180,7 +190,7 @@ namespace DeskNotes
             more.Width = 38;
             more.Height = 34;
             more.Margin = new Thickness(0,0,8,0);
-            more.ToolTip = "新建、改色、查看历史及更多操作";
+            more.ToolTip = "新建、颜色、透明度、已完成记录及更多操作";
             AutomationProperties.SetName(more,"便签菜单");
             more.Click += (s,e) => ShowMenu(false);
             headerGrid.Children.Add(more);
@@ -318,13 +328,28 @@ namespace DeskNotes
 
         Border BuildRow(Todo task)
         {
-            var row = new Border { BorderBrush = Hairline, MinHeight = 47,
+            var row = new Border { BorderBrush = Hairline, MinHeight = 47, Tag = task,
                 BorderThickness = new Thickness(0, rows.Children.Count == 0 ? 0 : 1,0,0) };
             var line = new Grid();
             row.Child = line;
+            var pin = Flat(task.Pinned ? "★" : "☆",20);
+            pin.FontFamily = new FontFamily("Segoe UI Symbol");
+            pin.Foreground = task.Pinned ? Paint("#BF7000") : Paint("#77756B");
+            pin.ToolTip = task.Pinned ? "取消置顶" : "重要事项置顶";
+            AutomationProperties.SetName(pin,(string)pin.ToolTip);
+            pin.Width = 32;
+            pin.Height = 35;
+            pin.Margin = new Thickness(6,0,0,0);
+            pin.HorizontalAlignment = HorizontalAlignment.Left;
+            pin.Click += (s,e) => TogglePin(task);
+            line.Children.Add(pin);
+
+            var text = new StackPanel { Margin = new Thickness(40,5,77,5),
+                VerticalAlignment = VerticalAlignment.Center };
+            line.Children.Add(text);
             var field = Field();
             field.Text = task.Text;
-            field.Margin = new Thickness(15,6,51,6);
+            if (task.Pinned) field.FontWeight = FontWeights.SemiBold;
             field.TextChanged += (s,e) => {
                 if (!string.IsNullOrWhiteSpace(field.Text)) { task.Text = field.Text; board.Change(); }
             };
@@ -336,6 +361,12 @@ namespace DeskNotes
                 if (e.Key == Key.Escape) { Focus(); e.Handled = true; }
             };
             var editMenu = new ContextMenu { FontSize=14, FontFamily=FontFamily };
+            AddMenu(editMenu,(string)pin.ToolTip,() => TogglePin(task));
+            string reminderLabel = task.DueUtc.HasValue ? "修改到期提醒" : "设置到期提醒";
+            AddMenu(editMenu,reminderLabel,() => board.EditReminder(Note,task));
+            if (task.DueUtc.HasValue)
+                AddMenu(editMenu,"取消提醒",() => board.CancelReminder(Note,task));
+            editMenu.Items.Add(new Separator());
             AddMenu(editMenu,"剪切",() => field.Cut());
             AddMenu(editMenu,"复制",() => field.Copy());
             AddMenu(editMenu,"粘贴",() => field.Paste());
@@ -346,7 +377,32 @@ namespace DeskNotes
             });
             field.ContextMenu = editMenu;
             editMenu.Opened += (s,e) => popup = editMenu;
-            line.Children.Add(field);
+            text.Children.Add(field);
+            var clock = new System.Windows.Shapes.Path {
+                Data = Geometry.Parse("M 17,9 A 8,8 0 1 1 1,9 A 8,8 0 1 1 17,9 M 9,4.5 L 9,9 12.5,11"),
+                Stroke = task.DueUtc.HasValue ? Accent : Paint("#6C7179"), StrokeThickness = 1.5,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round
+            };
+            var reminder = Flat(clock,14);
+            reminder.HorizontalAlignment = HorizontalAlignment.Right;
+            reminder.Height = 35;
+            reminder.Width = 30;
+            reminder.Margin = new Thickness(0,0,46,0);
+            reminder.ToolTip = reminderLabel;
+            AutomationProperties.SetName(reminder,reminderLabel);
+            reminder.Click += (s,e) => board.EditReminder(Note,task);
+            line.Children.Add(reminder);
+            if (task.DueUtc.HasValue)
+            {
+                var when = task.DueUtc.Value.ToLocalTime();
+                var due = Flat(when.ToString("yyyy-MM-dd HH:mm"),13);
+                due.Height = 23;
+                due.HorizontalAlignment = HorizontalAlignment.Left;
+                due.Foreground = Accent;
+                due.ToolTip = "点击修改或取消到期提醒";
+                due.Click += (s,e) => board.EditReminder(Note, task);
+                text.Children.Add(due);
+            }
             var mark = new TextBlock { Text = "✓", FontFamily = new FontFamily("Segoe UI Symbol"),
                 FontSize = 14, Foreground = Accent, FontWeight = FontWeights.Bold, Visibility = Visibility.Hidden,
                 VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
@@ -366,16 +422,41 @@ namespace DeskNotes
             return row;
         }
 
+        void TogglePin(Todo task)
+        {
+            if (board.IsHidden || !Note.Items.Contains(task)) return;
+            task.Pinned = !task.Pinned;
+            board.Change();
+            Rebuild();
+            var target = rows.Children.OfType<Border>().First(r => r.Tag == task);
+            target.BringIntoView();
+        }
+
         internal void Rebuild()
         {
             rows.Children.Clear();
-            foreach (var item in Note.Items)
+            // Stable display order keeps the original position for unpin/undo.
+            foreach (var item in Note.Items.OrderByDescending(t => t.Pinned))
                 if (item != draft) rows.Children.Add(BuildRow(item));
             AdjustMinimum();
         }
+        internal void RefreshReminder(Todo task)
+        {
+            var row = rows.Children.OfType<Border>().FirstOrDefault(r => r.Tag == task);
+            if (row == null) return;
+            var replacement = BuildRow(task);
+            replacement.BorderThickness = row.BorderThickness;
+            int index = rows.Children.IndexOf(row);
+            rows.Children.RemoveAt(index);
+            rows.Children.Insert(index,replacement);
+        }
         void AdjustMinimum()
         {
-            MinHeight = 127 + (rows.Children.Count > 0 ? 47 : 0) + (retry.Visibility == Visibility.Visible ? 29 : 0);
+            // In automatic mode WPF must measure the actual rows before resizing.
+            // Raising MinHeight during the first layout can lock in one line and
+            // leave the scroll viewer reporting its previous, empty extent.
+            MinHeight = SizeToContent == SizeToContent.Height ? 127 :
+                127 + (rows.Children.Count > 0 ? 47 : 0) + (retry.Visibility == Visibility.Visible ? 29 : 0);
         }
         internal void Completed(DoneItem done)
         {
@@ -395,6 +476,10 @@ namespace DeskNotes
             undo.Visibility = Visibility.Collapsed;
             add.Margin = new Thickness(38,5,20,5);
         }
+        internal void ClearUndoIfChanged(HashSet<DoneItem> changed)
+        {
+            if (lastDone != null && changed.Contains(lastDone)) ClearUndo(lastDone);
+        }
         internal void SetError(string error)
         {
             retry.ToolTip = error;
@@ -405,7 +490,7 @@ namespace DeskNotes
         void ApplyColor()
         {
             paper.Background = Paint(ColorsByIndex[Note.Color,1]);
-            header.Background = Paint(ColorsByIndex[Note.Color,2]);
+            tint.Background = Paint(ColorsByIndex[Note.Color,2]);
             placeholder.Foreground = plus.Foreground = undo.Foreground = Accent;
         }
         static MenuItem AddMenu(ItemsControl parent, string title, Action action)
@@ -415,12 +500,47 @@ namespace DeskNotes
             parent.Items.Add(item);
             return item;
         }
+        void AddTransparencyMenu(ContextMenu menu)
+        {
+            var option = AddMenu(menu,"便签透明度",() => {});
+            var panel = new StackPanel { Width = 186, Margin = new Thickness(6,5,6,5) };
+            var value = new TextBlock { Foreground = Ink, Margin = new Thickness(0,0,0,7) };
+            var slider = new Slider {
+                Minimum = 0, Maximum = Note.MaxTransparency, Value = Note.Transparency,
+                TickFrequency = 5, IsSnapToTickEnabled = true, IsMoveToPointEnabled = true,
+                SmallChange = 5, LargeChange = 10
+            };
+            AutomationProperties.SetName(slider,"便签透明度");
+            Action update = () => {
+                option.InputGestureText = Note.Transparency + "%";
+                value.Text = "背景透明度  " + Note.Transparency + "%";
+                backdrop.Opacity = 1 - Note.Transparency / 100.0;
+            };
+            update();
+            Action apply = () => {
+                board.Data.SetTransparency(Note,(int)Math.Round(slider.Value));
+                update();
+                board.Change();
+            };
+            slider.ValueChanged += (s,e) => apply();
+            panel.Children.Add(value);
+            panel.Children.Add(slider);
+            option.Items.Add(new MenuItem { Header = panel, StaysOpenOnClick = true });
+            AddMenu(option,"恢复不透明",() => {
+                if (slider.Value == 0) apply();
+                else slider.Value = 0;
+            });
+        }
+        void NewNote()
+        {
+            board.Add(Note);
+        }
         void ShowMenu(bool mouse)
         {
             FinishTitle(true);
             var list = new ContextMenu { FontFamily = FontFamily, FontSize = 14, PlacementTarget = more,
                 Placement = mouse ? PlacementMode.MousePoint : PlacementMode.Bottom };
-            AddMenu(list,"新建便签",board.Add).InputGestureText = "Ctrl+N";
+            AddMenu(list,"新建便签",NewNote).InputGestureText = "Ctrl+N";
             AddMenu(list,"修改标题",() => Dispatcher.BeginInvoke(new Action(Rename))).InputGestureText = "F2";
             var palette = AddMenu(list,"便签颜色",() => {});
             for (int i=0; i<6; i++)
@@ -429,15 +549,18 @@ namespace DeskNotes
                 var option = AddMenu(palette,ColorsByIndex[i,0],() => {
                     Note.Color = index;
                     ApplyColor();
+                    Rebuild();
                     board.Change();
                 });
                 option.Icon = new Border { Width=15,Height=15,CornerRadius=new CornerRadius(7.5),
                     BorderBrush=Hairline, BorderThickness=new Thickness(1), Background=Paint(ColorsByIndex[i,2]) };
                 if (i == Note.Color) option.FontWeight = FontWeights.Bold;
             }
+            AddTransparencyMenu(list);
             AddMenu(list,"按内容调整高度",() => {
                 Note.Height = 0;
                 SizeToContent = SizeToContent.Height;
+                AdjustMinimum();
                 board.Change();
             });
             list.Items.Add(new Separator());
@@ -472,6 +595,7 @@ namespace DeskNotes
             grip.DragStarted += (s,e) => {
                 double h = ActualHeight;
                 SizeToContent = SizeToContent.Manual;
+                AdjustMinimum();
                 Height = h;
             };
             grip.DragDelta += (s,e) => {

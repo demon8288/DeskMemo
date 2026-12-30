@@ -104,6 +104,32 @@ namespace DeskNotes
                 Check(records.Items.Count==1,"cancel delete");
                 Click(button("ask"));Click(button("delete"));
                 Check(b.Data.History.Count==0 && records.Items.Count==0,"delete history");
+                // Drive the real history window through Board and on to disk.
+                var selected = n.Items.Take(2).ToArray();
+                var hidden = new Todo { Text = "不在筛选范围" };
+                other.Items.Add(hidden);
+                foreach (var item in selected) b.Complete(n,item);
+                b.Complete(other,hidden);
+                search.Text = "我的待办"; Pump();
+                var all = (CheckBox)root.FindName("SelectAll");
+                all.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,all)); Pump();
+                Check(records.Items.Count==2 && all.IsChecked==true,"select only matching history");
+                using (var locked = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+                {
+                    Click(button("restoreSelected"));
+                    Check(all.IsChecked==true && ((TextBlock)root.FindName("Error")).IsVisible &&
+                        n.Items.Count==2 && b.Data.History.Count==3, "locked file retains batch and checks");
+                }
+                Click(button("restoreSelected"));
+                var saved = new Store(folder).Load();
+                Check(saved.History.Single().Id==hidden.Id && records.Items.Count==0 &&
+                    saved.Notes[0].Items.Take(2).Select(t=>t.Id).SequenceEqual(selected.Select(t=>t.Id)),
+                    "filtered batch restore saved in original order");
+                search.Clear(); Pump();
+                all.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,all)); Pump();
+                Click(button("askSelected")); Click(button("deleteSelected"));
+                Check(records.Items.Count==0 && new Store(folder).Load().History.Count==0 &&
+                    n.Items.Count==4 && !button("askSelected").IsEnabled,"confirmed batch delete saved");
                 b.TogglePrivacy();Pump();
                 Check(b.History==null && b.Windows.Values.All(v=>!v.IsVisible) && new Store(folder).Load().PrivateMode,"hide history, all notes and persist privacy");
                 b.TogglePrivacy();Pump();

@@ -15,8 +15,8 @@ using Drawing = System.Drawing;
 [assembly: AssemblyTitle("桌面便签")]
 [assembly: AssemblyProduct("桌面便签")]
 [assembly: AssemblyDescription("便携式桌面待办清单")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace DeskNotes
@@ -85,7 +85,7 @@ namespace DeskNotes
         }
     }
 
-    internal sealed class Board : IDisposable
+    internal sealed partial class Board : IDisposable
     {
         internal readonly NotesData Data;
         internal readonly Dictionary<Note,NoteWindow> Windows = new Dictionary<Note,NoteWindow>();
@@ -118,6 +118,7 @@ namespace DeskNotes
             bool first = Data.Notes.All(n => n.X == -99999);
             foreach (var n in Data.Notes.ToArray()) Open(n);
             if (first && !IsHidden) Change();
+            StartReminders();
             if (withTray)
             {
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
@@ -152,10 +153,10 @@ namespace DeskNotes
             return win;
         }
 
-        internal void Add()
+        internal void Add(Note source = null)
         {
             if (IsHidden) return;
-            var note = Data.AddNote();
+            var note = Data.AddNote(source);
             Open(note);
             Change();
         }
@@ -211,6 +212,8 @@ namespace DeskNotes
             if (!n.Items.Contains(item) || string.IsNullOrWhiteSpace(item.Text)) return false;
             var done = Data.Complete(n,item);
             if (!Commit(() => { Data.History.Remove(done); n.Items.Insert(done.Index,item); })) return false;
+            CloseEditor(item);
+            CheckReminders();
             Windows[n].Completed(done);
             History?.Refresh();
             return true;
@@ -218,29 +221,47 @@ namespace DeskNotes
 
         internal void Restore(DoneItem done)
         {
-            int index = Data.History.IndexOf(done);
-            if (index < 0 || IsHidden) return;
-            bool existed = Data.Notes.Exists(n => n.Id == done.NoteId);
-            var note = Data.Restore(done);
-            if (!Commit(() => {
-                if (!existed) Data.Notes.Remove(note);
-                else note.Items.RemoveAll(x => x.Id == done.Id);
-                Data.History.Insert(index,done);
-            })) return;
-            var win = Open(note);
-            win.ClearUndo(done);
-            win.Rebuild();
-            History?.Refresh();
+            RestoreHistory(new[] { done });
         }
 
-        internal void DeleteHistory(DoneItem done)
+        internal bool RestoreHistory(DoneItem[] items)
         {
-            int index = Data.History.IndexOf(done);
-            if (index < 0 || IsHidden) return;
-            Data.History.RemoveAt(index);
-            if (!Commit(() => Data.History.Insert(index,done))) return;
-            foreach (var w in Windows.Values) w.ClearUndo(done);
+            return ChangeHistory(items, true);
+        }
+
+        internal bool DeleteHistory(DoneItem[] items)
+        {
+            return ChangeHistory(items, false);
+        }
+
+        bool ChangeHistory(DoneItem[] items, bool restore)
+        {
+            if (disposed || IsHidden) return false;
+            var history = Data.History.ToArray();
+            int noteCount = Data.Notes.Count;
+            var affected = Data.ApplyHistory(items, restore);
+            if (affected == null) return false;
+            // An entire batch uses one file replacement. Keep the same note, task
+            // and history objects on failure so existing editor bindings survive.
+            if (!Commit(() => {
+                Data.History.Clear();
+                Data.History.AddRange(history);
+                if (!restore) return;
+                Data.Notes.RemoveRange(noteCount, Data.Notes.Count - noteCount);
+                var restoredIds = new HashSet<string>(items.Select(i => i.Id));
+                foreach (var note in affected) note.Items.RemoveAll(t => restoredIds.Contains(t.Id));
+            })) return false;
+            var changed = new HashSet<DoneItem>(items);
+            foreach (var win in Windows.Values) win.ClearUndoIfChanged(changed);
+            foreach (var note in affected)
+            {
+                NoteWindow win;
+                if (Windows.TryGetValue(note, out win)) win.Rebuild();
+                else Open(note);
+            }
+            if (restore) CheckReminders();
             History?.Refresh();
+            return true;
         }
 
         internal void RemoveItem(Note note, Todo item)
@@ -248,7 +269,10 @@ namespace DeskNotes
             int index = note.Items.IndexOf(item);
             if (index < 0) return;
             note.Items.RemoveAt(index);
-            if (Commit(() => note.Items.Insert(index,item))) Windows[note].Rebuild();
+            if (!Commit(() => note.Items.Insert(index,item))) return;
+            CloseEditor(item);
+            CheckReminders();
+            Windows[note].Rebuild();
         }
 
         internal void RemoveNote(Note note)
@@ -257,6 +281,8 @@ namespace DeskNotes
             if (index < 0) return;
             Data.Notes.RemoveAt(index);
             if (!Commit(() => Data.Notes.Insert(index,note))) return;
+            foreach (var task in note.Items) CloseEditor(task);
+            CheckReminders();
             var win = Windows[note];
             Windows.Remove(note);
             win.Retire();
@@ -268,7 +294,7 @@ namespace DeskNotes
             if (IsHidden) return;
             if (History == null)
             {
-                History = new HistoryWindow(Data,Restore,DeleteHistory);
+                History = new HistoryWindow(Data,RestoreHistory,DeleteHistory);
                 History.Closed += (s,e) => History = null;
                 History.Show();
             }
@@ -283,6 +309,7 @@ namespace DeskNotes
             Data.PrivateMode = !Data.PrivateMode;
             if (IsHidden)
             {
+                HideReminders();
                 History?.Close();
                 foreach (var w in Windows.Values.ToList()) w.Conceal();
             }
@@ -290,6 +317,7 @@ namespace DeskNotes
             {
                 if (Data.Notes.Count == 0) Add();
                 foreach (var w in Windows.Values.ToList()) w.Present();
+                CheckReminders();
             }
             dirty = true;
             Flush();
@@ -302,7 +330,7 @@ namespace DeskNotes
             icon = Drawing.Icon.ExtractAssociatedIcon(executable);
             menu = new Forms.ContextMenuStrip { ShowImageMargin = true, Font = new Drawing.Font("Microsoft YaHei UI",10f) };
             tray = new Forms.NotifyIcon { Icon = icon, Text = "桌面便签", ContextMenuStrip = menu };
-            newNote = MenuItem("新建便签",Add);
+            newNote = MenuItem("新建便签",() => Add());
             history = MenuItem("已完成记录",ShowHistory);
             menu.Items.Add(new Forms.ToolStripSeparator());
             privacy = MenuItem("演示模式", TogglePrivacy);
@@ -400,6 +428,7 @@ namespace DeskNotes
             if (trayEnabled) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= ScreensChanged;
             disposed = true;
             save.Stop();
+            StopReminders();
             if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
             menu?.Dispose();
             icon?.Dispose();

@@ -21,6 +21,82 @@ namespace DeskNotes
             throw new Exception("Expected " + typeof(T).Name + ": " + name);
         }
 
+        private static void LegacyFile(string folder)
+        {
+            Directory.CreateDirectory(folder);
+            const string original = @"{""Version"":1,""NextColor"":1,""PrivateMode"":false,
+                ""Notes"":[{""Id"":""n"",""Title"":""原有便签"",""Color"":0,""X"":20,""Y"":50,
+                    ""Width"":320,""Height"":0,""Items"":[{""Id"":""a"",""Text"":""待办""}]}],
+                ""History"":[{""Id"":""b"",""Text"":""已完成"",""Color"":0,""Index"":1,
+                    ""CompletedUtc"":""\/Date(1760000000000)\/"",""NoteId"":""n"",""NoteTitle"":""原有便签""}]}";
+            File.WriteAllText(Path.Combine(folder,"notes.json"),original,new UTF8Encoding(false));
+            var store = new Store(folder);
+            var data = store.Load();
+            var note = data.Notes.Single();
+            var task = note.Items.Single();
+            var done = data.History.Single();
+            Check(note.Transparency == 0 && !task.Pinned && !done.Pinned && !task.DueUtc.HasValue &&
+                !done.DueUtc.HasValue && note.Title == done.NoteTitle && task.Text == "待办" && done.Text == "已完成",
+                "open v1.0 note and completion without new fields");
+            note.Transparency = 35;
+            task.Pinned = true;
+            var due = DateTime.UtcNow.Date.AddDays(2);
+            task.DueUtc = due;
+            data.Complete(note,task);
+            store.Save(data);
+            var reloaded = new Store(folder).Load();
+            Check(File.ReadAllText(Path.Combine(folder,"notes.bak")) == original &&
+                reloaded.Notes.Single().Transparency == 35 && reloaded.History[1].Id == done.Id &&
+                reloaded.History[0].Pinned && reloaded.History[0].DueUtc == due &&
+                reloaded.History[0].DueUtc.Value.Kind == DateTimeKind.Utc,
+                "upgrade preserves original backup, old history, new reminder and pin");
+            var restored = reloaded.Restore(reloaded.History.First());
+            Check(restored.Items.Single().DueUtc == due && restored.Items[0].Pinned, "restore saved reminder and pin");
+            note.Transparency = -1;
+            Throws<InvalidDataException>(() => store.Save(data), "reject negative transparency");
+            note.Transparency = Note.MaxTransparency + 1;
+            Throws<InvalidDataException>(() => store.Save(data), "reject excessive transparency");
+            note.Transparency = 10;
+            done.DueUtc = DateTime.Now;
+            Throws<InvalidDataException>(() => store.Save(data), "reject local reminder in persisted data");
+        }
+
+        private static void TransparencyDefaults(string folder)
+        {
+            var store = new Store(folder);
+            var data = store.Load();
+            var first = data.Notes.Single();
+            Check(first.Transparency == 0, "new profile is opaque");
+            // v1.1.0 persisted per-note transparency only.
+            first.Transparency = 40;
+            store.Save(data);
+            data = store.Load();
+            first = data.Notes.Single();
+            var second = data.AddNote();
+            Check(second.Transparency == 40 && second.Color == 1 && second.Items.Count == 0,
+                "v1.1.0 fallback copies transparency without changing color sequence");
+            data.SetTransparency(second,15);
+            var third = data.AddNote(first);
+            Check(third.Transparency == 40 && first.Transparency == 40 && second.Transparency == 15,
+                "source overrides remembered value without changing other notes");
+            store.Save(data);
+            data = store.Load();
+            Check(data.AddNote().Transparency == 15, "restart remembers last adjustment over last creation");
+            data.SetTransparency(data.Notes[0],0);
+            store.Save(data);
+            data = store.Load();
+            Check(data.AddNote().Transparency == 0, "remembered reset overrides a nonzero previous note");
+            data.SetTransparency(data.Notes[0],25);
+            data.Notes.Clear();
+            store.Save(data);
+            data = store.Load();
+            Check(data.AddNote().Transparency == 25, "remember preference after deleting all notes");
+            Throws<ArgumentOutOfRangeException>(() => data.SetTransparency(data.Notes[0],61),
+                "reject invalid adjustment");
+            Check(data.Notes[0].Transparency == 25 && data.AddNote().Transparency == 25,
+                "invalid adjustment affects neither source nor preference");
+        }
+
         public static int Main(string[] args)
         {
             if (args.Length != 1)
@@ -33,6 +109,8 @@ namespace DeskNotes
             string file = Path.Combine(dir, "notes.json");
             string bak = Path.Combine(dir, "notes.bak");
             Console.WriteLine("Output: " + root);
+            LegacyFile(Path.Combine(root,"升级测试"));
+            TransparencyDefaults(Path.Combine(root,"透明度"));
             var store = new Store(dir);
             var data = store.Load();
             var a = data.Notes.Single();

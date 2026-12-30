@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 
@@ -11,6 +12,8 @@ namespace DeskNotes
     {
         [DataMember(IsRequired = true)] public string Id = Guid.NewGuid().ToString("N");
         [DataMember(IsRequired = true)] public string Text = "";
+        [DataMember(EmitDefaultValue = false)] public bool Pinned;
+        [DataMember(EmitDefaultValue = false)] public DateTime? DueUtc;
     }
 
     [DataContract]
@@ -23,6 +26,9 @@ namespace DeskNotes
         [DataMember(IsRequired = true)] public double Y = -99999;
         [DataMember(IsRequired = true)] public double Width = 320;
         [DataMember(IsRequired = true)] public double Height; // Zero selects automatic height.
+        // A missing value in a v1.0 file means fully opaque.
+        [DataMember(EmitDefaultValue = false)] public int Transparency;
+        public const int MaxTransparency = 60;
         [DataMember(IsRequired = true)] public List<Todo> Items = new List<Todo>();
     }
 
@@ -36,6 +42,8 @@ namespace DeskNotes
         [DataMember(IsRequired = true)] public int Color;
         [DataMember(IsRequired = true)] public int Index;
         [DataMember(IsRequired = true)] public DateTime CompletedUtc = DateTime.UtcNow;
+        [DataMember(EmitDefaultValue = false)] public bool Pinned;
+        [DataMember(EmitDefaultValue = false)] public DateTime? DueUtc;
     }
 
     [DataContract]
@@ -43,6 +51,8 @@ namespace DeskNotes
     {
         [DataMember(IsRequired = true)] private int Version = 1;
         [DataMember(IsRequired = true)] private int NextColor;
+        // Older saves have no remembered slider value. An explicit 0 is a reset.
+        [DataMember(EmitDefaultValue = false)] private int? LastTransparency;
         [DataMember(IsRequired = true)] public List<Note> Notes = new List<Note>();
         [DataMember(IsRequired = true)] public List<DoneItem> History = new List<DoneItem>();
         [DataMember(IsRequired = true)] public bool PrivateMode;
@@ -54,12 +64,22 @@ namespace DeskNotes
             return data;
         }
 
-        public Note AddNote()
+        public Note AddNote(Note source = null)
         {
-            var note = new Note { Color = NextColor };
+            var note = new Note {
+                Color = NextColor,
+                Transparency = source?.Transparency ?? LastTransparency ?? Notes.LastOrDefault()?.Transparency ?? 0
+            };
             NextColor = (NextColor + 1) % 6;
             Notes.Add(note);
             return note;
+        }
+
+        internal void SetTransparency(Note note, int value)
+        {
+            if (value < 0 || value > Note.MaxTransparency) throw new ArgumentOutOfRangeException(nameof(value));
+            note.Transparency = value;
+            LastTransparency = value;
         }
 
         // A task keeps its own identity, even when several rows have the same text.
@@ -70,7 +90,7 @@ namespace DeskNotes
                 throw new InvalidOperationException("这条待办已不在当前便签中。");
             var done = new DoneItem {
                 Id = item.Id, Text = item.Text, NoteId = n.Id, NoteTitle = n.Title,
-                Color = n.Color, Index = index
+                Color = n.Color, Index = index, Pinned = item.Pinned, DueUtc = item.DueUtc
             };
             n.Items.RemoveAt(index);
             History.Insert(0, done);
@@ -79,18 +99,46 @@ namespace DeskNotes
 
         public Note Restore(DoneItem done)
         {
-            if (!History.Contains(done))
+            var affected = ApplyHistory(new[] { done }, true);
+            if (affected == null)
                 throw new InvalidOperationException("这条历史记录已被处理。");
-            var note = Notes.Find(n => n.Id == done.NoteId);
-            if (note == null)
+            return affected.Single();
+        }
+
+        // Replay completions backwards, regardless of checkbox order. Each saved
+        // index describes the list at the instant that particular row was removed.
+        internal List<Note> ApplyHistory(DoneItem[] selection, bool restore)
+        {
+            if (selection == null || selection.Length == 0) return null;
+            var picked = new HashSet<DoneItem>(selection);
+            if (picked.Count != selection.Length || picked.Contains(null)) return null;
+            var ordered = History.Where(picked.Contains).ToList();
+            if (ordered.Count != selection.Length) return null;
+
+            var affected = new List<Note>();
+            if (restore)
             {
-                note = new Note { Id = done.NoteId, Title = done.NoteTitle, Color = done.Color };
-                Notes.Add(note);
+                var byId = Notes.ToDictionary(n => n.Id);
+                var seen = new HashSet<Note>();
+                var now = DateTime.UtcNow;
+                foreach (var done in ordered)
+                {
+                    Note note;
+                    if (!byId.TryGetValue(done.NoteId, out note))
+                    {
+                        note = new Note { Id = done.NoteId, Title = done.NoteTitle, Color = done.Color };
+                        Notes.Add(note);
+                        byId.Add(note.Id, note);
+                    }
+                    if (seen.Add(note)) affected.Add(note);
+                    note.Items.Insert(Math.Min(done.Index, note.Items.Count), new Todo {
+                        Id = done.Id, Text = done.Text, Pinned = done.Pinned,
+                        DueUtc = done.DueUtc > now ? done.DueUtc : null
+                    });
+                }
             }
-            int index = Math.Min(done.Index, note.Items.Count);
-            note.Items.Insert(index, new Todo { Id = done.Id, Text = done.Text });
-            History.Remove(done);
-            return note;
+            History.RemoveAll(picked.Contains);
+            return affected;
         }
 
         internal void Validate()
@@ -99,6 +147,8 @@ namespace DeskNotes
                 throw new InvalidDataException("请使用支持此数据版本的桌面便签。");
             if (Notes == null || History == null || !ValidColor(NextColor))
                 throw new InvalidDataException("便签数据不完整。");
+            if (LastTransparency < 0 || LastTransparency > Note.MaxTransparency)
+                throw new InvalidDataException("新建便签的透明度设置异常。");
             var notes = new HashSet<string>();
             var tasks = new HashSet<string>();
             foreach (var n in Notes)
@@ -106,22 +156,26 @@ namespace DeskNotes
                 if (n == null || string.IsNullOrWhiteSpace(n.Id) || !notes.Add(n.Id) ||
                     n.Title == null || !ValidColor(n.Color) || n.Items == null ||
                     !Finite(n.X) || !Finite(n.Y) || !Finite(n.Width) || !Finite(n.Height) ||
-                    n.Width <= 0 || n.Height < 0)
+                    n.Width <= 0 || n.Height < 0 || n.Transparency < 0 || n.Transparency > Note.MaxTransparency)
                     throw new InvalidDataException("便签名称、编号或布局数据异常。");
                 foreach (var item in n.Items)
                     if (item == null || item.Text == null || string.IsNullOrWhiteSpace(item.Id) ||
-                        !tasks.Add(item.Id))
+                        !tasks.Add(item.Id) || !ValidDue(item.DueUtc))
                         throw new InvalidDataException("待办事项数据异常或重复。");
             }
             foreach (var done in History)
                 if (done == null || string.IsNullOrWhiteSpace(done.Id) || !tasks.Add(done.Id) ||
                     done.Text == null || string.IsNullOrWhiteSpace(done.NoteId) ||
                     done.NoteTitle == null || done.Index < 0 || !ValidColor(done.Color) ||
-                    done.CompletedUtc == default(DateTime))
+                    done.CompletedUtc == default(DateTime) || !ValidDue(done.DueUtc))
                     throw new InvalidDataException("历史记录数据异常或重复。");
         }
 
         private static bool Finite(double value) { return !double.IsNaN(value) && !double.IsInfinity(value); }
+        private static bool ValidDue(DateTime? value)
+        {
+            return !value.HasValue || (value.Value.Kind == DateTimeKind.Utc && value.Value != default(DateTime));
+        }
         private static bool ValidColor(int value) { return value >= 0 && value < 6; }
     }
 
