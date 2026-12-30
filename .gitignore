@@ -1,0 +1,26 @@
+# Portable data and local backups
+Data/
+notes.json
+notes.bak
+desknotes.lock
+
+# Compiled packages and verification runs
+*.exe
+*.zip
+*.pdb
+*.tmp
+out/
+checks/
+bin/
+obj/
+Run-*/
+DesktopRun-*/
+隔离测试 */
+
+# Local workspace and design drafts
+.vs/
+.vscode/
+.codex/
+AGENTS.md
+便携式桌面便签-*.png
+便携式桌面便签-*.txt
