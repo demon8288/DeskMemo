@@ -18,7 +18,7 @@ namespace DeskNotes
         internal ReminderEditor(string taskText, DateTime? dueUtc, Func<DateTime?, bool> apply)
         {
             this.apply = apply;
-            Title = "到期提醒 · 桌面便签";
+            Title = "到期提醒 · " + AppInfo.Name;
             Width = Math.Min(464, SystemParameters.WorkArea.Width);
             MaxHeight = SystemParameters.WorkArea.Height;
             SizeToContent = SizeToContent.Height;

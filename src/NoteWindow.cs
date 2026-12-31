@@ -34,6 +34,8 @@ namespace DeskNotes
         readonly TextBlock caption = new TextBlock(), placeholder = new TextBlock();
         readonly TextBox editor = Field(), add = Field();
         readonly Button undo = Flat("撤销",14), retry = Flat("未保存 · 点此重试",13);
+        readonly Button hideAll = Flat(new Border { Width = 15, Height = 2, Background = Ink,
+            CornerRadius = new CornerRadius(1) },14);
         readonly Button more = Flat("⋯",23), plus = Flat("＋",19);
         readonly Grid headerGrid = new Grid();
         readonly StackPanel footerPanel = new StackPanel();
@@ -164,7 +166,7 @@ namespace DeskNotes
             caption.FontWeight = FontWeights.Bold;
             caption.FontSize = 21;
             caption.Foreground = Ink;
-            caption.Margin = new Thickness(17,0,50,0);
+            caption.Margin = new Thickness(17,0,88,0);
             caption.VerticalAlignment = VerticalAlignment.Center;
             caption.TextTrimming = TextTrimming.CharacterEllipsis;
             caption.ToolTip = "双击修改标题，拖动可移动便签";
@@ -174,7 +176,7 @@ namespace DeskNotes
             editor.FontWeight = FontWeights.SemiBold;
             editor.TextWrapping = TextWrapping.NoWrap;
             editor.Background = Paint("#B0FFFFFF");
-            editor.Margin = new Thickness(13,0,51,0);
+            editor.Margin = new Thickness(13,0,89,0);
             editor.Visibility = Visibility.Collapsed;
             editor.LostKeyboardFocus += (s,e) => FinishTitle(true);
             editor.KeyDown += (s,e) => {
@@ -186,6 +188,14 @@ namespace DeskNotes
                 }
             };
             headerGrid.Children.Add(editor);
+            hideAll.HorizontalAlignment = HorizontalAlignment.Right;
+            hideAll.Width = 38;
+            hideAll.Height = 34;
+            hideAll.Margin = new Thickness(0,0,46,0);
+            hideAll.ToolTip = "演示模式 · 隐藏全部便签";
+            AutomationProperties.SetName(hideAll,(string)hideAll.ToolTip);
+            hideAll.Click += (s,e) => { if (!board.IsHidden) board.TogglePrivacy(); };
+            headerGrid.Children.Add(hideAll);
             more.HorizontalAlignment = HorizontalAlignment.Right;
             more.Width = 38;
             more.Height = 34;
@@ -195,7 +205,7 @@ namespace DeskNotes
             more.Click += (s,e) => ShowMenu(false);
             headerGrid.Children.Add(more);
             headerGrid.MouseLeftButtonDown += (s,e) => {
-                if (more.IsMouseOver || editor.IsMouseOver) return;
+                if (hideAll.IsMouseOver || more.IsMouseOver || editor.IsMouseOver) return;
                 if (e.ClickCount >= 2) { Rename(); e.Handled = true; return; }
                 Focus();
                 if (e.LeftButton == MouseButtonState.Pressed)
@@ -571,12 +581,13 @@ namespace DeskNotes
                 if (Confirm("删除这张便签和其中的 " + Note.Items.Count + " 条待办？\n已完成的历史记录仍会保留。"))
                     board.RemoveNote(Note);
             }).Foreground = Paint("#A92535");
+            MenuBrand.AddNote(list,board.CheckForUpdates);
             popup = list;
             list.IsOpen = true;
         }
         bool Confirm(string message)
         {
-            return MessageBox.Show(this,message,"桌面便签",MessageBoxButton.YesNo,
+            return MessageBox.Show(this,message,AppInfo.Name,MessageBoxButton.YesNo,
                 MessageBoxImage.Question,MessageBoxResult.No) == MessageBoxResult.Yes && !board.IsHidden;
         }
 

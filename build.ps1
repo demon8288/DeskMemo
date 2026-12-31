@@ -6,6 +6,7 @@ $dotnet = (Get-Command dotnet.exe).Source
 $sdk = Get-ChildItem -Directory (Join-Path (Split-Path -Parent $dotnet) 'sdk') | Where-Object { Test-Path (Join-Path $_.FullName 'Roslyn\bincore\csc.dll') } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $csc = Join-Path $sdk.FullName 'Roslyn\bincore\csc.dll'
 $refs = @('mscorlib','System','System.Core','System.Xaml','System.Xml','System.Runtime.Serialization','System.Drawing','System.Windows.Forms','Microsoft.CSharp','WPF\WindowsBase','WPF\PresentationCore','WPF\PresentationFramework')
+$refs += @('System.Net.Http','System.IO.Compression')
 $source = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | ForEach-Object { $_.FullName })
 if (!(Test-Path -LiteralPath $OutputDir)) { [void](New-Item -ItemType Directory -Path $OutputDir) }
 $target = 'winexe'

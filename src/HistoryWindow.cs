@@ -77,7 +77,7 @@ namespace DeskNotes
             this.data = data;
             this.restore = restore;
             this.delete = delete;
-            Title = "已完成 · 桌面便签";
+            Title = "已完成 · " + AppInfo.Name;
             Width = Math.Min(650, SystemParameters.WorkArea.Width);
             Height = Math.Min(590, SystemParameters.WorkArea.Height);
             MinWidth = 460;

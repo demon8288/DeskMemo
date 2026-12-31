@@ -19,7 +19,7 @@ namespace DeskNotes
         {
             this.note = note;
             Item = item;
-            Title = "到期提醒 · 桌面便签";
+            Title = "到期提醒 · " + AppInfo.Name;
             ShowActivated = false;
             ShowInTaskbar = false;
             Topmost = true;

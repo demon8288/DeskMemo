@@ -48,6 +48,14 @@ try {
     $after=Get-Content -LiteralPath $data -Raw -Encoding utf8 | ConvertFrom-Json
     if($after.Notes.Count -ne 2){throw 'Failed to add note'}
     Write-Output 'PASS single-instance and tray new note'
+    $info=(Get-Item -LiteralPath $exe).VersionInfo
+    if($info.ProductName -ne '查哥便签贴'){throw 'Product name mismatch'}
+    Invoke-TestItem '演示模式 · 隐藏全部便签'
+    if(!(Get-Content -LiteralPath $data -Raw -Encoding utf8 | ConvertFrom-Json).PrivateMode){throw 'Header button did not hide all'}
+    if(Find-ReleaseControl '添加事项'){throw 'Header button left a note visible'}
+    Open-TestTray
+    Invoke-TestItem '结束演示，恢复便签'
+    Write-Output 'PASS product name and header hide-all'
     Open-TestTray
     Invoke-TestItem '演示模式，隐藏全部'
     if(!(Get-Content -LiteralPath $data -Raw -Encoding utf8 | ConvertFrom-Json).PrivateMode){throw 'Privacy on failed'}
@@ -58,7 +66,7 @@ try {
     if(!(Find-ReleaseControl '添加事项')){throw 'No note after resume'}
     Write-Output 'PASS tray hide and resume'
     Open-TestTray
-    Invoke-TestItem '退出桌面便签'
+    Invoke-TestItem '退出查哥便签贴'
     if(!$app.WaitForExit(3500) -or $app.ExitCode -ne 0){throw 'Exit failed'}
     Write-Output 'PASS clean tray exit'
 } finally {

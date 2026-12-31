@@ -144,7 +144,7 @@ namespace DeskNotes
         internal void Validate()
         {
             if (Version != 1)
-                throw new InvalidDataException("请使用支持此数据版本的桌面便签。");
+                throw new InvalidDataException("请使用支持此数据版本的" + AppInfo.Name + "。");
             if (Notes == null || History == null || !ValidColor(NextColor))
                 throw new InvalidDataException("便签数据不完整。");
             if (LastTransparency < 0 || LastTransparency > Note.MaxTransparency)

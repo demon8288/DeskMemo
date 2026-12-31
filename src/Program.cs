@@ -12,20 +12,32 @@ using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using Drawing = System.Drawing;
 
-[assembly: AssemblyTitle("桌面便签")]
-[assembly: AssemblyProduct("桌面便签")]
+[assembly: AssemblyTitle(DeskNotes.AppInfo.Name)]
+[assembly: AssemblyProduct(DeskNotes.AppInfo.Name)]
 [assembly: AssemblyDescription("便携式桌面待办清单")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion(DeskNotes.AppInfo.Build)]
+[assembly: AssemblyFileVersion(DeskNotes.AppInfo.Build)]
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 
 namespace DeskNotes
 {
+    internal static class AppInfo
+    {
+        internal const string Name = "查哥便签贴";
+        internal const string Build = "1.2.0.0";
+        internal const string Executable = "桌面便签.exe";
+        internal const string Manual = "使用说明.txt";
+        internal static readonly Version Version = new Version(typeof(AppInfo).Assembly.GetName().Version.ToString(3));
+        internal static string DisplayVersion { get { return "v" + Version; } }
+    }
+
     internal static class Program
     {
         [STAThread]
-        public static int Main()
+        public static int Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == UpdateSession.Apply)
+                return UpdateSession.RunWorker(args);
             try
             {
                 var folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Data");
@@ -47,8 +59,11 @@ namespace DeskNotes
                             null, Timeout.Infinite, false);
                         try
                         {
-                            app.SessionEnding += (sender, args) => { if (!desk.FinishEditing()) args.Cancel = true; };
-                            app.Startup += (sender, args) => desk.Start();
+                            app.SessionEnding += (sender, ending) => { if (!desk.FinishEditing()) ending.Cancel = true; };
+                            app.Startup += (sender, start) => {
+                                desk.Start();
+                                UpdateSession.Started(args);
+                            };
                             return app.Run();
                         }
                         finally { listener.Unregister(null); }
@@ -57,9 +72,10 @@ namespace DeskNotes
             }
             catch (Exception ex)
             {
-                MessageBox.Show("桌面便签无法继续运行。\n\n" + ex.GetBaseException().Message +
+                if (args.Length == 3 && args[0] == UpdateSession.Resume) return 1;
+                MessageBox.Show(AppInfo.Name + "无法继续运行。\n\n" + ex.GetBaseException().Message +
                     "\n\n请检查程序旁的 Data 文件夹。若数据文件损坏，请先备份整个文件夹，再按使用说明恢复。",
-                    "桌面便签", MessageBoxButton.OK, MessageBoxImage.Error);
+                    AppInfo.Name, MessageBoxButton.OK, MessageBoxImage.Error);
                 return 1;
             }
         }
@@ -76,7 +92,7 @@ namespace DeskNotes
             }
             catch (IOException ex) when ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 33)
             {
-                throw new IOException("另一份桌面便签正在使用此数据文件夹。请先退出正在运行的程序。");
+                throw new IOException("另一份" + AppInfo.Name + "正在使用此数据文件夹。请先退出正在运行的程序。");
             }
             catch (UnauthorizedAccessException)
             {
@@ -309,6 +325,7 @@ namespace DeskNotes
             Data.PrivateMode = !Data.PrivateMode;
             if (IsHidden)
             {
+                updateWindow?.Close();
                 HideReminders();
                 History?.Close();
                 foreach (var w in Windows.Values.ToList()) w.Conceal();
@@ -329,7 +346,7 @@ namespace DeskNotes
         {
             icon = Drawing.Icon.ExtractAssociatedIcon(executable);
             menu = new Forms.ContextMenuStrip { ShowImageMargin = true, Font = new Drawing.Font("Microsoft YaHei UI",10f) };
-            tray = new Forms.NotifyIcon { Icon = icon, Text = "桌面便签", ContextMenuStrip = menu };
+            tray = new Forms.NotifyIcon { Icon = icon, Text = AppInfo.Name, ContextMenuStrip = menu };
             newNote = MenuItem("新建便签",() => Add());
             history = MenuItem("已完成记录",ShowHistory);
             menu.Items.Add(new Forms.ToolStripSeparator());
@@ -337,10 +354,11 @@ namespace DeskNotes
             startup = MenuItem("开机自启", () => SetStartup(!autorun.Enabled));
             removeLink = MenuItem("取消旧的开机自启", () => SetStartup(false));
             retry = MenuItem("重试保存", () => {
-                if (!Flush()) MessageBox.Show("仍未保存，请检查数据文件夹。\n" + Failure,"桌面便签");
+                if (!Flush()) MessageBox.Show("仍未保存，请检查数据文件夹。\n" + Failure,AppInfo.Name);
             });
             menu.Items.Add(new Forms.ToolStripSeparator());
-            MenuItem("退出桌面便签", Exit);
+            MenuItem("退出" + AppInfo.Name, Exit);
+            MenuBrand.AddTray(menu, icon, CheckForUpdates);
             try { autorun = new Startup(executable); } catch (Exception ex) { startup.ToolTipText = ex.Message; }
             menu.Opening += (s,e) => PrepareMenu();
             tray.MouseClick += (s,e) => {
@@ -355,7 +373,7 @@ namespace DeskNotes
             var item = new Forms.ToolStripMenuItem(text);
             item.Click += (s,e) => {
                 try { action(); }
-                catch (Exception ex) { MessageBox.Show(ex.GetBaseException().Message, "桌面便签"); }
+                catch (Exception ex) { MessageBox.Show(ex.GetBaseException().Message, AppInfo.Name); }
             };
             menu.Items.Add(item);
             return item;
@@ -365,8 +383,8 @@ namespace DeskNotes
         {
             if (tray == null) return;
             tray.Icon = icon;
-            tray.Text = (Failure != null ? "未保存 · " : "") + (IsHidden ?
-                "桌面便签 · 演示中，单击恢复" : "桌面便签 · 单击隐藏，右键管理");
+            tray.Text = (Failure != null ? "未保存 · " : "") + AppInfo.Name +
+                (IsHidden ? " · 演示中，单击恢复" : " · 单击隐藏，右键管理");
         }
 
         void PrepareMenu()
@@ -401,11 +419,14 @@ namespace DeskNotes
             // A second launch during a presentation never exposes private content.
             var point = Forms.Cursor.Position;
             menu.Show(point);
+            // With the last WPF dialog closed there may be no active window.
+            // Give a menu requested by a second launch its own keyboard focus.
+            menu.Focus();
         }
 
         void Tip(string text)
         {
-            tray?.ShowBalloonTip(4000, "桌面便签", text, Forms.ToolTipIcon.Info);
+            tray?.ShowBalloonTip(4000, AppInfo.Name, text, Forms.ToolTipIcon.Info);
         }
 
         internal bool FinishEditing()
@@ -416,7 +437,7 @@ namespace DeskNotes
         void Exit()
         {
             if (!FinishEditing() && MessageBox.Show("仍有未保存的修改。强制退出将丢失这些修改。\n\n" +
-                Failure + "\n\n确定放弃未保存的修改并退出吗？","桌面便签",MessageBoxButton.YesNo,
+                Failure + "\n\n确定放弃未保存的修改并退出吗？",AppInfo.Name,MessageBoxButton.YesNo,
                 MessageBoxImage.Warning,MessageBoxResult.No) != MessageBoxResult.Yes) return;
             Dispose();
             Application.Current.Shutdown();
@@ -427,6 +448,7 @@ namespace DeskNotes
             if (disposed) return;
             if (trayEnabled) Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= ScreensChanged;
             disposed = true;
+            updateWindow?.Close();
             save.Stop();
             StopReminders();
             if (tray != null) { tray.Visible = false; tray.Dispose(); tray = null; }
