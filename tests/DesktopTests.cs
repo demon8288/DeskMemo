@@ -14,7 +14,8 @@ using Forms = System.Windows.Forms;
 namespace DeskNotes
 {
     // Interactive test only. Kept out of the product by build.ps1.
-    // Requires an idle, unlocked Windows desktop. No screenshots or pointer clicks.
+    // Requires an idle, unlocked Windows desktop. Only the explicit "click"
+    // case clicks once on a verified blank area of the desktop.
     internal static class DesktopTests
     {
         [STAThread]
@@ -22,9 +23,9 @@ namespace DeskNotes
         {
             var cases = new[] { "d", "m", "shell" };
             if (args.Length < 1 || args[0] != "--exercise-desktop" || args.Length > 2 ||
-                (args.Length == 2 && !cases.Contains(args[1])))
+                (args.Length == 2 && !cases.Contains(args[1]) && args[1] != "click"))
             {
-                Console.Error.WriteLine("Usage: DesktopTests.exe --exercise-desktop [d|m|shell]");
+                Console.Error.WriteLine("Usage: DesktopTests.exe --exercise-desktop [d|m|shell|click]");
                 return 2;
             }
             if (args.Length == 2) cases = new[] { args[1] };
@@ -46,14 +47,40 @@ namespace DeskNotes
                         var n = board.Data.Notes[i];
                         n.Width = 278;
                         n.X = mid + (i == 0 ? -area.Width * .31 : area.Width * .04);
-                        n.Y = area.Top + area.Height * .31;
+                        n.Y = area.Top + area.Height * .22;
                         n.Title = "桌面显示测试 " + (i + 1);
                         n.Items.Add(new Todo { Text = "检查完成按钮" });
                     }
                     board.Start(false);
                     Wait(450);
+                    // A note created from the menu or Ctrl+N joins the existing
+                    // desktop windows after startup, before another app opens.
+                    board.Add(board.Data.Notes[0]);
+                    var added = board.Data.Notes.Last();
+                    added.Items.Add(new Todo { Text = "新建后检查完成按钮" });
+                    var addedWindow = board.Windows[added];
+                    addedWindow.Rebuild();
+                    Wait(250);
+                    var rect = addedWindow.Bounds();
+                    Require(SetWindowPos(new WindowInteropHelper(addedWindow).Handle, IntPtr.Zero,
+                        mid - rect.Width / 2, area.Top + (int)(area.Height * .57), 0, 0, 0x15),
+                        "Cannot position the newly added note.");
+                    Wait(250);
                     var targets = board.Windows.Values.SelectMany(Targets).ToArray();
-                    Require(targets.Length == 4, "Expected two controls per note.");
+                    Require(targets.Length == 6, "Expected two controls per note.");
+                    foreach (var handle in targets.Select(t => t.Note).Distinct())
+                    {
+                        Require(GetWindow(handle, 4) == IntPtr.Zero, "Note has a hidden owner.");
+                        Require((GetWindowLong(handle, -20) & 0x40080) == 0x80,
+                            "Note is not a taskbar-excluded tool window.");
+                    }
+                    // A small floating window can cover the new note's centre
+                    // without covering either of its interactive targets.
+                    var floating = new Window {
+                        WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                        ShowActivated = false, ShowInTaskbar = false, Topmost = true,
+                        Width = 20, Height = 20, Background = Brushes.SteelBlue
+                    };
                     var cover = new Window {
                         Title = "桌面便签 · 临时测试窗口", ResizeMode = ResizeMode.CanMinimize,
                         Content = new TextBlock { Text = "正在验证显示桌面，测试结束后此窗口会自动关闭。",
@@ -63,6 +90,11 @@ namespace DeskNotes
                     };
                     try
                     {
+                        floating.Show();
+                        rect = addedWindow.Bounds();
+                        var marker = new WindowInteropHelper(floating).Handle;
+                        Require(SetWindowPos(marker, IntPtr.Zero, rect.Left + rect.Width / 2 - 10,
+                            rect.Top + rect.Height / 2 - 10, 20, 20, 0x14), "Cannot position floating test window.");
                         cover.Show();
                         var h = new WindowInteropHelper(cover).Handle;
                         var left = targets.Min(t => t.P.X) - 60;
@@ -75,9 +107,12 @@ namespace DeskNotes
                             cover.Activate();
                             Wait(200);
                         }
-                        foreach (var mode in cases) Exercise(mode, h, targets);
+                        var centre = new Pixel { X = rect.Left + rect.Width / 2, Y = rect.Top + rect.Height / 2 };
+                        Require(GetAncestor(WindowFromPoint(centre), 2) == marker,
+                            "The test window did not cover the new note's centre.");
+                        foreach (var mode in cases) Exercise(mode, h, targets, board, addedWindow);
                     }
-                    finally { cover.Close(); }
+                    finally { cover.Close(); floating.Close(); }
                 }
                 Console.WriteLine("PASS");
                 return 0;
@@ -90,9 +125,12 @@ namespace DeskNotes
             finally { app.Shutdown(); }
         }
 
-        private static void Exercise(string mode, IntPtr cover, Target[] targets)
+        private static void Exercise(string mode, IntPtr cover, Target[] targets, Board board, NoteWindow added)
         {
-            var label = mode == "d" ? "Win+D" : mode == "m" ? "Win+M" : "Taskbar ShowDesktopButton";
+            bool click = mode == "click";
+            if (click) mode = "d";
+            var label = click ? "Win+D and desktop click" :
+                mode == "d" ? "Win+D" : mode == "m" ? "Win+M" : "Taskbar ShowDesktopButton";
             Console.WriteLine(label + ": starting");
             var before = GetForegroundWindow();
             var idle = LastInput();
@@ -156,6 +194,44 @@ namespace DeskNotes
                     }
                 }
                 Require(allHit, label + ": note control is obscured.");
+                if (click)
+                {
+                    ClickBlankDesktop(ref stamp);
+                    for (int i = 0; i < 15; i++)
+                    {
+                        Wait(160);
+                        foreach (var t in targets)
+                        {
+                            if (t.Root == t.Note && IsWindowVisible(t.Note) && !IsIconic(t.Note)) continue;
+                            Probe("expected", t.Note);
+                            Probe("hit", t.Root);
+                            Probe("foreground", GetForegroundWindow());
+                            throw new InvalidOperationException(t.Name + " obscured after desktop click.");
+                        }
+                    }
+                    Console.WriteLine("PASS desktop click: all controls remained usable for 2.4 seconds.");
+                }
+                if (mode == "d")
+                {
+                    var addedHandle = new WindowInteropHelper(added).Handle;
+                    if (IsTopmost(addedHandle))
+                    {
+                        // Simulate a lost topmost style without changing focus.
+                        Require(SetWindowPos(addedHandle, new IntPtr(-2), 0, 0, 0, 0, 0x13),
+                            "Cannot simulate a change in the new note's Z order.");
+                        Wait(420);
+                        Require(targets.All(t => t.Root == t.Note), "New note did not recover its desktop position.");
+                        Console.WriteLine("Win+D: new note recovered after a Z order change.");
+                    }
+                    board.TogglePrivacy();
+                    Wait(360);
+                    Require(targets.All(t => !IsWindowVisible(t.Note) && !IsTopmost(t.Note)),
+                        "Privacy mode left visible or topmost windows.");
+                    board.TogglePrivacy();
+                    Wait(420);
+                    Require(targets.All(t => t.Root == t.Note), "Notes not restored after privacy mode.");
+                    Console.WriteLine("Win+D: all notes hidden and restored by privacy mode.");
+                }
             }
             finally
             {
@@ -190,7 +266,65 @@ namespace DeskNotes
                 finally { GC.KeepAlive(shell); }
             }
             Require(!IsIconic(cover) && targets.All(t => t.Root != t.Note && t.Root != GetShellWindow()), label + ": normal window not restored above notes.");
-            Console.WriteLine(label + ": ordinary window restored above both notes.");
+            Require(targets.All(t => !IsTopmost(t.Note)),
+                label + ": a note stayed topmost after restore.");
+            Console.WriteLine(label + ": ordinary window restored above all notes.");
+        }
+
+        private static bool IsTopmost(IntPtr hwnd)
+        {
+            return (GetWindowLong(hwnd, -20) & 8) != 0;
+        }
+
+        private static bool EmptyDesktopAt(Pixel p)
+        {
+            var w = WindowFromPoint(p);
+            var name = new System.Text.StringBuilder(64);
+            GetClassName(w, name, name.Capacity);
+            if (name.ToString() != "SysListView32" ||
+                FindWindowEx(GetAncestor(w, 2), IntPtr.Zero, "SHELLDLL_DefView", null) == IntPtr.Zero)
+                return false;
+            var element = AutomationElement.FromPoint(new Point(p.X, p.Y));
+            return element != null && element.Current.ControlType == ControlType.List &&
+                element.Current.NativeWindowHandle == w.ToInt32();
+        }
+
+        private static void ClickBlankDesktop(ref uint stamp)
+        {
+            Pixel original;
+            Require(GetCursorPos(out original), "Cannot locate pointer.");
+            var area = Forms.Screen.PrimaryScreen.WorkingArea;
+            for (int i = 0; i < 12; i++)
+            {
+                var p = new Pixel { X = area.Left + area.Width / 2 + 20 * i,
+                    Y = area.Top + area.Height / 2 };
+                if (!EmptyDesktopAt(p)) continue;
+                Require(KeysUp() && stamp != 0 && stamp == LastInput(), "Input changed before desktop click.");
+                Require(SetCursorPos(p.X, p.Y), "Cannot position pointer.");
+                try
+                {
+                    stamp = LastInput();
+                    Pixel current;
+                    Require(EmptyDesktopAt(p) && KeysUp() && stamp == LastInput() &&
+                        GetCursorPos(out current) && current.Equals(p), "Desktop click cancelled.");
+                    var events = new Input[2];
+                    events[0].Payload.Padding.Flags = 2;
+                    events[1].Payload.Padding.Flags = 4;
+                    int size = Marshal.SizeOf(typeof(Input));
+                    uint sent = SendInput(2, events, size);
+                    if (sent == 1) SendInput(1, new[] { events[1] }, size);
+                    Require(sent == 2, "Windows rejected the desktop click.");
+                    Wait(80);
+                }
+                finally
+                {
+                    Pixel current;
+                    if (GetCursorPos(out current) && current.Equals(p)) SetCursorPos(original.X, original.Y);
+                    stamp = LastInput();
+                }
+                return;
+            }
+            throw new InvalidOperationException("No confirmed blank desktop point. No click sent.");
         }
 
         [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder b,int n);
@@ -314,6 +448,8 @@ namespace DeskNotes
             public UIntPtr Extra;
         }
         [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref InputTime time);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out Pixel point);
+        [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
         [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] events, int size);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();

@@ -2,7 +2,9 @@
 
 一款免安装的 Windows 待办便签。按 **Win+D** 回到桌面，就能查看和勾选待办。切回 Excel、浏览器等工作窗口后，便签留在下方。
 
-**[下载查哥便签贴 v1.4.0 Windows 便携版 ZIP](https://github.com/demon8288/DeskMemo/releases/download/v1.4.0/DeskMemo-v1.4.0-Windows.zip)**　·　[查看所有版本](https://github.com/demon8288/DeskMemo/releases)　·　[完整使用说明](便携版/使用说明.txt)
+**[下载查哥便签贴 v1.4.2 Windows 便携版 ZIP](https://github.com/demon8288/DeskMemo/releases/download/v1.4.2/DeskMemo-v1.4.2-Windows.zip)**　·　[查看所有版本](https://github.com/demon8288/DeskMemo/releases)　·　[完整使用说明](便携版/使用说明.txt)
+
+**v1.4.2 修复多张便签显示不全的问题**　新建便签后，打开其他工作窗口，再按 Win+D 并单击桌面空白处，原有和新建的便签都会留在桌面上。切回工作窗口后，便签回到下方。演示模式下，全部便签仍保持隐藏。
 
 从 v1.2.0 开始，原「桌面便签」更名为「查哥便签贴」。程序仍叫 `桌面便签.exe`，原快捷方式和开机自启设置可继续使用。
 

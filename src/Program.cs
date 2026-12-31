@@ -24,7 +24,7 @@ namespace DeskNotes
     internal static class AppInfo
     {
         internal const string Name = "查哥便签贴";
-        internal const string Build = "1.4.0.0";
+        internal const string Build = "1.4.2.0";
         internal const string Executable = "桌面便签.exe";
         internal const string Manual = "使用说明.txt";
         internal static readonly Version Version = new Version(typeof(AppInfo).Assembly.GetName().Version.ToString(3));

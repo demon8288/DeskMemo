@@ -14,7 +14,7 @@ namespace DeskNotes
         private readonly Window window;
         private readonly HwndSource source;
         private readonly IntPtr hwnd;
-        private bool disposed, aboveShell;
+        private bool disposed, aboveShell, covered;
 
         // All note windows share one WPF dispatcher and one position check.
         private static readonly List<DesktopHost> notes = new List<DesktopHost>();
@@ -27,7 +27,8 @@ namespace DeskNotes
         private const int WS_MINIMIZEBOX = 0x20000, WS_MAXIMIZEBOX = 0x10000;
         private const int WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_TOPMOST = 8;
         private const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10;
-        private const uint Flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE;
+        private const uint SWP_NOOWNERZORDER = 0x0200;
+        private const uint Flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         private const int GW_HWNDPREV = 3, SW_SHOWNOACTIVATE = 4;
         private const int WM_SYSCOMMAND = 0x0112, SC_MINIMIZE = 0xF020;
         private const string Marker = "DeskNotes.DesktopWindow.3685484e-225c-4b3f-b537-328e67d048cd";
@@ -107,6 +108,36 @@ namespace DeskNotes
                 FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero;
         }
 
+        private bool CoveredByDesktop(IntPtr desktop, IntPtr shell)
+        {
+            NativeRect r;
+            if (!Visible || !GetWindowRect(hwnd, out r)) return false;
+            // A floating tool or another note may cover the centre. Sample
+            // inside the paper, away from its transparent border and shadow.
+            int dx = (r.Right - r.Left) / 4, dy = (r.Bottom - r.Top) / 4;
+            return DesktopAt((r.Left + r.Right) / 2, (r.Top + r.Bottom) / 2, desktop, shell) ||
+                DesktopAt(r.Left + dx, r.Top + dy, desktop, shell) ||
+                DesktopAt(r.Right - dx, r.Bottom - dy, desktop, shell);
+        }
+
+        private static bool DesktopAt(int x, int y, IntPtr desktop, IntPtr shell)
+        {
+            var root = GetAncestor(WindowFromPoint(new Pixel { X = x, Y = y }), 2);
+            return root == desktop || (shell != IntPtr.Zero && root == shell);
+        }
+
+        private void SetAboveShell(bool raise)
+        {
+            // The style alone does not tell us which window receives a click.
+            // Reorder an already topmost note only if Explorer still covers it.
+            if (!raise && !aboveShell) return;
+            bool topmost = (GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            if (raise && topmost && !covered) return;
+            IntPtr after = !raise ? new IntPtr(-2) : topmost ? IntPtr.Zero : new IntPtr(-1);
+            if (SetWindowPos(hwnd, after, 0, 0, 0, 0, Flags))
+                aboveShell = raise;
+        }
+
         private static bool Arrange()
         {
             if (moving) return true;
@@ -118,42 +149,42 @@ namespace DeskNotes
                 {
                     // The privacy mode deliberately hides these windows. Never
                     // call ShowWindow on a hidden note, including during startup.
-                    if (!note.Visible) continue;
+                    if (!note.Visible)
+                    {
+                        note.SetAboveShell(false);
+                        continue;
+                    }
                     if (IsIconic(note.hwnd)) ShowWindow(note.hwnd, SW_SHOWNOACTIVATE);
                     count++;
                 }
                 if (count == 0) return true;
                 IntPtr desktop = Desktop();
-                if (desktop == IntPtr.Zero) return false;
+                if (desktop == IntPtr.Zero)
+                {
+                    foreach (var note in notes) note.SetAboveShell(false);
+                    return false;
+                }
                 // During Show Desktop, the foreground desktop can occlude even
                 // a non-minimized HWND_TOP window. Only bridge this interval
                 // when the icon host really is covering one of our controls.
                 IntPtr foreground = GetForegroundWindow();
+                IntPtr shell = GetShellWindow();
                 bool inFront = GetWindow(desktop, 2) != IntPtr.Zero;
-                bool desktopActive = foreground == desktop || foreground == GetShellWindow() ||
+                bool desktopActive = foreground == desktop || (shell != IntPtr.Zero && foreground == shell) ||
                     (inFront && (GetProp(foreground,Marker) != IntPtr.Zero ||
                         (GetWindowLong(foreground, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) ==
                         (WS_EX_TOOLWINDOW | WS_EX_TOPMOST)));
+                // Decide before moving any windows. Once Show Desktop covers
+                // one note, the whole visible group must clear the shell,
+                // including notes created while the desktop is already shown.
+                bool raise = false;
                 foreach (var note in notes)
                 {
-                    if (note.aboveShell && (!desktopActive || !note.Visible))
-                    {
-                        if (SetWindowPos(note.hwnd,new IntPtr(-2),0,0,0,0,Flags))
-                            note.aboveShell = false;
-                    }
-                    if (desktopActive && note.Visible && !note.aboveShell)
-                    {
-                        NativeRect r;
-                        if (GetWindowRect(note.hwnd,out r))
-                        {
-                            var center = new Pixel { X=(r.Left+r.Right)/2, Y=(r.Top+r.Bottom)/2 };
-                            IntPtr root = GetAncestor(WindowFromPoint(center),2);
-                            if (root == desktop || root == GetShellWindow())
-                                note.aboveShell = SetWindowPos(note.hwnd,new IntPtr(-1),0,0,0,0,Flags);
-                        }
-                    }
+                    note.covered = desktopActive && note.CoveredByDesktop(desktop, shell);
+                    if (note.covered || (desktopActive && note.aboveShell && note.Visible)) raise = true;
                 }
-                if (desktopActive && notes.Exists(n => n.aboveShell)) return true;
+                foreach (var note in notes) note.SetAboveShell(raise && note.Visible);
+                if (raise) return true;
 
                 // Win+D can move the desktop itself above a non-minimized note.
                 // Discover the entire existing band of notes once. Preserve its

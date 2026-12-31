@@ -90,7 +90,9 @@ namespace DeskNotes
             AllowsTransparency = true;
             Background = Brushes.Transparent;
             ShowActivated = false;
-            ShowInTaskbar = false;
+            // DesktopHost hides the HWND from the taskbar with WS_EX_TOOLWINDOW.
+            // Setting WPF ShowInTaskbar=false would also create a hidden owner
+            // that Explorer can move separately during Show Desktop.
             ResizeMode = ResizeMode.NoResize;
             FontFamily = new FontFamily("Microsoft YaHei UI, Microsoft YaHei, Segoe UI");
             TextOptions.SetTextFormattingMode(this,TextFormattingMode.Display);
