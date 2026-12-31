@@ -113,9 +113,9 @@ namespace DeskNotes
         {
             var menu = OpenMenu(window);
             var commands = menu.Items.OfType<MenuItem>().Select(item => item.Header as string).ToList();
-            Check(new[] { "新建便签", "修改标题", "便签颜色", "便签透明度", "按内容调整高度",
+            Check(new[] { "新建便签", "修改标题", "便签颜色", "便签透明度", "字号（所有便签）", "按内容调整高度",
                 "已完成记录", "演示模式 · 隐藏全部", "删除此便签" }.All(commands.Contains),
-                "all prior note actions remain available");
+                "shared size menu and all prior note actions are available");
             var label = Visuals<TextBlock>(menu).Single(t => HasBrand(t.Text));
             var update = ButtonNamed(menu, Update);
             Pump(280); // Let the system menu opening animation finish before capturing the popup.

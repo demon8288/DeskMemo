@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -131,13 +132,102 @@ namespace DeskNotes
             }
         }
 
+        static IEnumerable<Border> Rows(DependencyObject root)
+        {
+            if (root is Border row && row.Tag is Todo)
+            {
+                yield return row;
+                yield break;
+            }
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+                foreach (var child in Rows(VisualTreeHelper.GetChild(root, i))) yield return child;
+        }
+
+        static void OrderRollback(string folder)
+        {
+            string file = Path.Combine(folder, "notes.json");
+            using (var board = new Board(new Store(folder)))
+            {
+                var data = board.Data;
+                var note = data.Notes.Single();
+                var tasks = "ABCDEFG".ToDictionary(id => id, id => new Todo { Id = id.ToString(), Text = "核对名单" });
+                foreach (char id in "ABCDEFG") note.Items.Add(tasks[id]);
+                foreach (char id in "FBDA") note.TogglePin(tasks[id]);
+                Check(note.MoveWithinGroup(tasks['D'], tasks['B'], false) &&
+                    note.MoveWithinGroup(tasks['G'], tasks['C'], false), "prepare two manually ordered groups");
+                board.Start(false);
+                var window = board.Windows[note];
+                board.Change();
+                Check(board.Flush(), "save initial order before locking");
+
+                void Locked(Action action, string label)
+                {
+                    window.UpdateLayout();
+                    var rows = Rows(window).ToArray();
+                    var items = note.Items.ToArray();
+                    var order = note.OrderedItems().ToArray();
+                    var pins = note.PinOrder;
+                    var history = data.History.ToArray();
+                    var bytes = File.ReadAllBytes(file);
+                    using (var locked = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        action();
+                        window.UpdateLayout();
+                        Check(board.Failure != null && data.Notes.Single() == note && board.Windows[note] == window &&
+                            note.Items.SequenceEqual(items) && note.PinOrder == pins && data.History.SequenceEqual(history),
+                            label + " rolls back the original live objects and pin order");
+                        Check(note.OrderedItems().SequenceEqual(order) && Rows(window).SequenceEqual(rows) &&
+                            rows.Select(r => (Todo)r.Tag).SequenceEqual(order) && File.ReadAllBytes(file).SequenceEqual(bytes),
+                            label + " leaves the same rows, display order and saved bytes");
+                    }
+                }
+
+                void VerifyOrder(string expected, string stage)
+                {
+                    window.UpdateLayout();
+                    var saved = new Store(folder).Load();
+                    var savedNote = saved.Notes.Single();
+                    Check(board.Failure == null && string.Concat(note.OrderedItems().Select(t => t.Id)) == expected &&
+                        Rows(window).Select(r => (Todo)r.Tag).SequenceEqual(note.OrderedItems()) &&
+                        string.Concat(savedNote.OrderedItems().Select(t => t.Id)) == expected &&
+                        savedNote.Items.Select(t => t.Id).SequenceEqual(note.Items.Select(t => t.Id)) &&
+                        savedNote.Items.Select(t => t.Pinned).SequenceEqual(note.Items.Select(t => t.Pinned)) &&
+                        saved.History.Select(t => t.Id).SequenceEqual(data.History.Select(t => t.Id)),
+                        stage + " matches visible rows, stored positions, star flags and history after reload");
+                }
+
+                VerifyOrder("FDBAGCE", "prepared order");
+                Locked(() => Check(!board.Complete(note, tasks['D']), "locked completion rejects the action"),
+                    "failed completion of a middle pin");
+                var pin = Complete(board, note, tasks['D']);
+                var ordinary = Complete(board, note, tasks['C']);
+                VerifyOrder("FBAGE", "retried completion and ordinary completion");
+                var selection = new[] { pin, ordinary };
+                Locked(() => Check(!board.RestoreHistory(selection), "locked mixed restore rejects the whole batch"),
+                    "failed mixed restore with three pins still active");
+                Check(board.RestoreHistory(selection) && data.History.Count == 0, "retry mixed restore with original records");
+                VerifyOrder("FDBAGCE", "restored mixed batch");
+                Locked(() => board.RemoveItem(note, tasks['B']), "failed single deletion of a middle pin");
+                Check(board.Flush(), "retry save of rolled-back order");
+                VerifyOrder("FDBAGCE", "retry save after rejected deletion");
+                board.RemoveItem(note, tasks['B']);
+                Check(!note.Items.Contains(tasks['B']) && data.History.Count == 0, "single deletion adds no completion");
+                VerifyOrder("FDAGCE", "single deletion after unlocking");
+            }
+        }
+
         [STAThread]
         public static int Main()
         {
             var folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Run-" + Guid.NewGuid().ToString("N"), "Data");
             Console.WriteLine(folder);
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { Run(folder); return 0; }
+            try
+            {
+                Run(folder);
+                OrderRollback(Path.Combine(Path.GetDirectoryName(folder), "OrderRollback"));
+                return 0;
+            }
             catch (Exception ex) { Console.WriteLine(ex); return 1; }
             finally { app.Shutdown(); }
         }

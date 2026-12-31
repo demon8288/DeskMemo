@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -118,6 +119,83 @@ namespace DeskNotes
                 bottom <= scroll.ActualHeight + 1 && last.ActualHeight > 0, "automatic height displays full last row");
         }
 
+        static Rect Bounds(FrameworkElement element, Border row)
+        {
+            return element.TransformToAncestor(row).TransformBounds(new Rect(element.RenderSize));
+        }
+
+        static void CheckOrderLayout(NoteWindow window, double size)
+        {
+            CheckAutoHeight(window);
+            foreach (var row in Children<Border>(window).Where(r => r.Tag is Todo))
+            {
+                var item = (Todo)row.Tag;
+                var grip = Children<Thumb>(row).Single(t => AutomationProperties.GetName(t) == "拖动排序");
+                var text = Children<TextBox>(row).Single();
+                var buttons = Children<Button>(row).ToArray();
+                var star = buttons.Single(b => AutomationProperties.GetName(b) ==
+                    (item.Pinned ? "取消置顶" : "重要事项置顶"));
+                var clock = buttons.Single(b => AutomationProperties.GetName(b) ==
+                    (item.DueUtc.HasValue ? "修改到期提醒" : "设置到期提醒"));
+                var done = buttons.Single(b => AutomationProperties.GetName(b) == "标记为已完成");
+                var parts = new FrameworkElement[] { grip, star, text, clock, done };
+                var rects = parts.Select(p => Bounds(p, row)).ToArray();
+                Check(grip.IsEnabled && grip.IsHitTestVisible && text.FontSize == size &&
+                    parts.All(p => p.IsVisible) && rects.All(r => r.Width > 0 && r.Height > 0 &&
+                        r.Left >= -1 && r.Right <= row.ActualWidth + 1 &&
+                        r.Top >= -1 && r.Bottom <= row.ActualHeight + 1) &&
+                    rects.Zip(rects.Skip(1), (a,b) => a.Right <= b.Left + 1).All(ok => ok),
+                    "grip, star, text, clock and checkbox fit in order: " + item.Text);
+                if (!item.DueUtc.HasValue) continue;
+                var when = item.DueUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+                var due = buttons.Single(b => b.Content as string == when);
+                var date = Bounds(due, row);
+                var label = Children<TextBlock>(due).Single(t => t.Text == when);
+                var natural = new TextBlock { Text = when, FontSize = label.FontSize,
+                    FontFamily = label.FontFamily, FontWeight = label.FontWeight };
+                TextOptions.SetTextFormattingMode(natural, TextOptions.GetTextFormattingMode(label));
+                natural.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                Check(text.LineCount > 1 && due.IsVisible && label.ActualWidth + 1 >= natural.DesiredSize.Width &&
+                    date.Width + 1 >= natural.DesiredSize.Width && date.Left >= -1 &&
+                    date.Right <= row.ActualWidth + 1 && date.Bottom <= row.ActualHeight + 1 &&
+                    rects.All(r => Rect.Intersect(date, r).Width <= 1 || Rect.Intersect(date, r).Height <= 1),
+                    "wrapped large text and complete reminder date fit without overlap");
+            }
+        }
+
+        static void OrderView(string folder)
+        {
+            using (var board = new Board(new Store(folder)))
+            {
+                var note = board.Data.Notes.Single();
+                note.Title = "课程备课";
+                var items = new[] { "制作 Excel 课件", "准备课堂练习", "确认培训时间",
+                    "整理学员反馈", "校对参考答案", "录制演示视频" }.Select(s => new Todo { Text = s }).ToArray();
+                note.Items.AddRange(items);
+                board.Start(false);
+                Pump();
+                var window = board.Windows[note];
+                Click(ActionButton(window, "重要事项置顶", 4));
+                Click(ActionButton(window, "重要事项置顶", 2));
+                Click(ActionButton(window, "重要事项置顶", 0));
+                CheckRows(window, items[4].Text, items[2].Text, items[0].Text, items[1].Text, items[3].Text, items[5].Text);
+                CheckOrderLayout(window, 17);
+                Capture(window, "order-note");
+                Click(ActionButton(window, "取消置顶", 1));
+                CheckRows(window, items[4].Text, items[0].Text, items[1].Text, items[2].Text, items[3].Text, items[5].Text);
+                Click(ActionButton(window, "重要事项置顶", 1));
+                CheckRows(window, items[4].Text, items[0].Text, items[2].Text, items[1].Text, items[3].Text, items[5].Text);
+                window.Width = window.MinWidth;
+                board.SetTextSize(NoteTextSize.Large);
+                var editor = Children<TextBox>(window).Single(t => t.Text == items[4].Text);
+                editor.Text = "校对 Excel 课堂练习参考答案";
+                Check(board.SetReminder(note, items[4], DateTime.Today.AddDays(1).AddHours(9).ToUniversalTime()),
+                    "set due time on first starred row");
+                CheckOrderLayout(window, 20);
+                Capture(window, "order-narrow");
+            }
+        }
+
         static void NoteActions(string folder)
         {
             using (var board = new Board(new Store(folder)))
@@ -135,10 +213,11 @@ namespace DeskNotes
                 var original = note.Items.ToArray();
                 Click(ActionButton(win,"重要事项置顶",2));
                 Click(ActionButton(win,"重要事项置顶",0));
-                CheckRows(win,original[0].Text,original[2].Text,original[1].Text,original[3].Text);
-                Click(ActionButton(win,"取消置顶"));
                 CheckRows(win,original[2].Text,original[0].Text,original[1].Text,original[3].Text);
-                Check(note.Items.SequenceEqual(original) && original[2].Pinned, "pin does not reorder stored tasks");
+                Click(ActionButton(win,"取消置顶",1));
+                CheckRows(win,original[2].Text,original[0].Text,original[1].Text,original[3].Text);
+                Check(note.Items.SequenceEqual(original) && original[2].Pinned && !original[0].Pinned,
+                    "unpinning the second star preserves the first and the stored task order");
                 Click(ActionButton(win,"设置到期提醒"));
                 var editor = OpenWindow<ReminderEditor>();
                 Check(editor != null, "open reminder editor from clock");
@@ -319,6 +398,7 @@ namespace DeskNotes
             Console.WriteLine(run);
             try
             {
+                OrderView(Path.Combine(run,"Order"));
                 NoteActions(Path.Combine(run,"Notes"));
                 Reminders(Path.Combine(run,"Reminders"));
                 return 0;

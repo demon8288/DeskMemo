@@ -35,16 +35,19 @@ namespace DeskNotes
             var note = data.Notes.Single();
             var task = note.Items.Single();
             var done = data.History.Single();
+            Check(data.TextSize == NoteTextSize.Standard, "legacy files use standard body text");
             Check(note.Transparency == 0 && !task.Pinned && !done.Pinned && !task.DueUtc.HasValue &&
                 !done.DueUtc.HasValue && note.Title == done.NoteTitle && task.Text == "待办" && done.Text == "已完成",
                 "open v1.0 note and completion without new fields");
             note.Transparency = 35;
+            data.TextSize = NoteTextSize.Large;
             task.Pinned = true;
             var due = DateTime.UtcNow.Date.AddDays(2);
             task.DueUtc = due;
             data.Complete(note,task);
             store.Save(data);
             var reloaded = new Store(folder).Load();
+            Check(reloaded.TextSize == NoteTextSize.Large, "upgrade persists the shared size");
             Check(File.ReadAllText(Path.Combine(folder,"notes.bak")) == original &&
                 reloaded.Notes.Single().Transparency == 35 && reloaded.History[1].Id == done.Id &&
                 reloaded.History[0].Pinned && reloaded.History[0].DueUtc == due &&
@@ -59,6 +62,37 @@ namespace DeskNotes
             note.Transparency = 10;
             done.DueUtc = DateTime.Now;
             Throws<InvalidDataException>(() => store.Save(data), "reject local reminder in persisted data");
+        }
+
+        private static void SharedTextSize(string folder)
+        {
+            var store = new Store(folder);
+            var data = store.Load();
+            Check(data.TextSize == NoteTextSize.Standard, "first launch uses standard body text");
+            var first = data.Notes.Single();
+            var task = new Todo { Text = "重点事项", Pinned = true };
+            first.Items.Add(task);
+            data.TextSize = NoteTextSize.Large;
+            data.Complete(first, task);
+            data.Notes.Clear();
+            data.TextSize = NoteTextSize.Small;
+            store.Save(data);
+            data = store.Load();
+            Check(data.Notes.Count == 0 && data.TextSize == NoteTextSize.Small,
+                "keep the new size without any open notes");
+            var restored = data.Restore(data.History.Single());
+            data.AddNote(restored);
+            data.AddNote();
+            Check(data.TextSize == NoteTextSize.Small && restored.Items.Single().Pinned,
+                "restoring and creating notes cannot replace the global size");
+            data.TextSize = NoteTextSize.Standard;
+            store.Save(data);
+            data = store.Load();
+            Check(data.TextSize == NoteTextSize.Standard && data.Notes.Count == 3,
+                "standard reset survives restart");
+            data.TextSize = (NoteTextSize)99;
+            Throws<InvalidDataException>(() => store.Save(data), "reject unknown text size");
+            Check(store.Load().TextSize == NoteTextSize.Standard, "invalid size preserves last save");
         }
 
         private static void TransparencyDefaults(string folder)
@@ -110,6 +144,7 @@ namespace DeskNotes
             string bak = Path.Combine(dir, "notes.bak");
             Console.WriteLine("Output: " + root);
             LegacyFile(Path.Combine(root,"升级测试"));
+            SharedTextSize(Path.Combine(root,"全局字号"));
             TransparencyDefaults(Path.Combine(root,"透明度"));
             var store = new Store(dir);
             var data = store.Load();

@@ -24,7 +24,7 @@ namespace DeskNotes
     internal static class AppInfo
     {
         internal const string Name = "查哥便签贴";
-        internal const string Build = "1.2.1.0";
+        internal const string Build = "1.4.0.0";
         internal const string Executable = "桌面便签.exe";
         internal const string Manual = "使用说明.txt";
         internal static readonly Version Version = new Version(typeof(AppInfo).Assembly.GetName().Version.ToString(3));
@@ -177,6 +177,14 @@ namespace DeskNotes
             Change();
         }
 
+        internal void SetTextSize(NoteTextSize size)
+        {
+            if (disposed || Data.TextSize == size) return;
+            Data.TextSize = size;
+            foreach (var window in Windows.Values) window.RefreshTextSize();
+            Change();
+        }
+
         internal void Change()
         {
             if (disposed) return;
@@ -226,8 +234,13 @@ namespace DeskNotes
         internal bool Complete(Note n, Todo item)
         {
             if (!n.Items.Contains(item) || string.IsNullOrWhiteSpace(item.Text)) return false;
+            var pins = n.PinOrder;
             var done = Data.Complete(n,item);
-            if (!Commit(() => { Data.History.Remove(done); n.Items.Insert(done.Index,item); })) return false;
+            if (!Commit(() => {
+                Data.History.Remove(done);
+                n.Items.Insert(done.Index,item);
+                n.PinOrder = pins;
+            })) return false;
             CloseEditor(item);
             CheckReminders();
             Windows[n].Completed(done);
@@ -255,6 +268,7 @@ namespace DeskNotes
             if (disposed || IsHidden) return false;
             var history = Data.History.ToArray();
             int noteCount = Data.Notes.Count;
+            var pinOrders = restore ? Data.Notes.ToDictionary(n => n, n => n.PinOrder) : null;
             var affected = Data.ApplyHistory(items, restore);
             if (affected == null) return false;
             // An entire batch uses one file replacement. Keep the same note, task
@@ -265,7 +279,11 @@ namespace DeskNotes
                 if (!restore) return;
                 Data.Notes.RemoveRange(noteCount, Data.Notes.Count - noteCount);
                 var restoredIds = new HashSet<string>(items.Select(i => i.Id));
-                foreach (var note in affected) note.Items.RemoveAll(t => restoredIds.Contains(t.Id));
+                foreach (var note in affected)
+                {
+                    note.Items.RemoveAll(t => restoredIds.Contains(t.Id));
+                    if (pinOrders.TryGetValue(note, out var pins)) note.PinOrder = pins;
+                }
             })) return false;
             var changed = new HashSet<DoneItem>(items);
             foreach (var win in Windows.Values) win.ClearUndoIfChanged(changed);
@@ -284,8 +302,9 @@ namespace DeskNotes
         {
             int index = note.Items.IndexOf(item);
             if (index < 0) return;
-            note.Items.RemoveAt(index);
-            if (!Commit(() => note.Items.Insert(index,item))) return;
+            var pins = note.PinOrder;
+            note.RemoveAt(index);
+            if (!Commit(() => { note.Items.Insert(index,item); note.PinOrder = pins; })) return;
             CloseEditor(item);
             CheckReminders();
             Windows[note].Rebuild();

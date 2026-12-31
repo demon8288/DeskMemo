@@ -17,7 +17,7 @@ namespace DeskNotes
     }
 
     [DataContract]
-    internal sealed class Note
+    internal sealed partial class Note
     {
         [DataMember(IsRequired = true)] public string Id = Guid.NewGuid().ToString("N");
         [DataMember(IsRequired = true)] public string Title = "新便签";
@@ -30,6 +30,8 @@ namespace DeskNotes
         [DataMember(EmitDefaultValue = false)] public int Transparency;
         public const int MaxTransparency = 60;
         [DataMember(IsRequired = true)] public List<Todo> Items = new List<Todo>();
+        // A missing order means the original, stable v1.3 display order.
+        [DataMember(EmitDefaultValue = false)] internal string[] PinOrder;
     }
 
     [DataContract]
@@ -41,10 +43,15 @@ namespace DeskNotes
         [DataMember(IsRequired = true)] public string NoteTitle = "";
         [DataMember(IsRequired = true)] public int Color;
         [DataMember(IsRequired = true)] public int Index;
+        [DataMember(EmitDefaultValue = false)] internal ItemPosition ListPosition;
+        [DataMember(EmitDefaultValue = false)] internal ItemPosition GroupPosition;
         [DataMember(IsRequired = true)] public DateTime CompletedUtc = DateTime.UtcNow;
         [DataMember(EmitDefaultValue = false)] public bool Pinned;
         [DataMember(EmitDefaultValue = false)] public DateTime? DueUtc;
     }
+
+    // Zero is also the value read from older files without a size setting.
+    internal enum NoteTextSize { Standard = 0, Small = 1, Large = 2 }
 
     [DataContract]
     internal sealed class NotesData
@@ -53,6 +60,7 @@ namespace DeskNotes
         [DataMember(IsRequired = true)] private int NextColor;
         // Older saves have no remembered slider value. An explicit 0 is a reset.
         [DataMember(EmitDefaultValue = false)] private int? LastTransparency;
+        [DataMember(EmitDefaultValue = false)] public NoteTextSize TextSize;
         [DataMember(IsRequired = true)] public List<Note> Notes = new List<Note>();
         [DataMember(IsRequired = true)] public List<DoneItem> History = new List<DoneItem>();
         [DataMember(IsRequired = true)] public bool PrivateMode;
@@ -92,7 +100,8 @@ namespace DeskNotes
                 Id = item.Id, Text = item.Text, NoteId = n.Id, NoteTitle = n.Title,
                 Color = n.Color, Index = index, Pinned = item.Pinned, DueUtc = item.DueUtc
             };
-            n.Items.RemoveAt(index);
+            n.RememberPosition(done, item);
+            n.RemoveAt(index);
             History.Insert(0, done);
             return done;
         }
@@ -131,7 +140,7 @@ namespace DeskNotes
                         byId.Add(note.Id, note);
                     }
                     if (seen.Add(note)) affected.Add(note);
-                    note.Items.Insert(Math.Min(done.Index, note.Items.Count), new Todo {
+                    note.RestoreItem(done, new Todo {
                         Id = done.Id, Text = done.Text, Pinned = done.Pinned,
                         DueUtc = done.DueUtc > now ? done.DueUtc : null
                     });
@@ -149,6 +158,8 @@ namespace DeskNotes
                 throw new InvalidDataException("便签数据不完整。");
             if (LastTransparency < 0 || LastTransparency > Note.MaxTransparency)
                 throw new InvalidDataException("新建便签的透明度设置异常。");
+            if (!Enum.IsDefined(typeof(NoteTextSize), TextSize))
+                throw new InvalidDataException("便签正文字号设置异常。");
             var notes = new HashSet<string>();
             var tasks = new HashSet<string>();
             foreach (var n in Notes)
@@ -162,6 +173,12 @@ namespace DeskNotes
                     if (item == null || item.Text == null || string.IsNullOrWhiteSpace(item.Id) ||
                         !tasks.Add(item.Id) || !ValidDue(item.DueUtc))
                         throw new InvalidDataException("待办事项数据异常或重复。");
+                if (n.PinOrder != null)
+                {
+                    var pins = new HashSet<string>(n.Items.Where(t => t.Pinned).Select(t => t.Id));
+                    if (pins.Count != n.PinOrder.Length || !pins.SetEquals(n.PinOrder))
+                        throw new InvalidDataException("星标事项的顺序与便签内容不一致。");
+                }
             }
             foreach (var done in History)
                 if (done == null || string.IsNullOrWhiteSpace(done.Id) || !tasks.Add(done.Id) ||
