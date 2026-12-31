@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -9,6 +10,8 @@ using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace DeskNotes
@@ -17,12 +20,13 @@ namespace DeskNotes
     // Staged files are never executed here.
     internal static class UpdateSource
     {
-        private const string Latest = "https://api.github.com/repos/demon8288/DeskMemo/releases/latest";
+        private const string ApiLatest = "https://api.github.com/repos/demon8288/DeskMemo/releases/latest";
         private const string Releases = "https://github.com/demon8288/DeskMemo/releases/";
         private const string Binary = AppInfo.Executable;
         private const string Guide = AppInfo.Manual;
         private const int MaxArchive = 16 * 1024 * 1024;
         private const int MaxMetadata = 1024 * 1024;
+        private enum Resource { WebAssets, Api, Package }
 
         [DataContract]
         private sealed class Release
@@ -58,21 +62,52 @@ namespace DeskNotes
             {
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("DeskMemo/" + current.ToString(3));
                 cancellation.ThrowIfCancellationRequested();
-                progress("正在检查更新…");
-                var json = Download(client, Latest, MaxMetadata, false, cancellation);
-                Asset asset;
-                var version = ReadRelease(json, out asset);
+                progress("正在查看最新正式版…");
+                var version = WebVersion(client, cancellation);
                 cancellation.ThrowIfCancellationRequested();
-                if (version <= current) return null;
+                if (version != null && version <= current) return null;
 
+                Asset asset = null;
+                if (version != null)
+                {
+                    progress("发现新版本 v" + version + "，正在核对更新包…");
+                    asset = WebAsset(client, version, cancellation);
+                }
+                if (asset == null)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    progress("正在通过备用通道核对版本…");
+                    Version apiVersion;
+                    try
+                    {
+                        var json = Download(client, ApiLatest, MaxMetadata, Resource.Api, cancellation);
+                        apiVersion = ReadRelease(json, out asset);
+                    }
+                    catch (Exception ex) when (version != null &&
+                        (ex is InvalidDataException || ex is IOException || ex is TimeoutException))
+                    {
+                        throw new InvalidDataException("发现新版 v" + version +
+                            "，暂时无法核实更新包，未安装。\n" + ex.Message, ex);
+                    }
+                    cancellation.ThrowIfCancellationRequested();
+                    if (version != null && version != apiVersion)
+                        throw new InvalidDataException("两处发布信息的版本不一致，已暂停更新，请稍后重试。");
+                    if (apiVersion <= current) return null;
+                    version = apiVersion;
+                }
+
+                cancellation.ThrowIfCancellationRequested();
                 progress("发现新版本 v" + version + "，正在下载更新包…");
-                var archive = Download(client, asset.Url, (int)asset.Size, true, cancellation);
+                // GitHub's web list shows a rounded size. Always enforce a hard
+                // byte limit and the full digest, plus exact length when supplied.
+                int limit = asset.Size > 0 ? (int)asset.Size : MaxArchive;
+                var archive = Download(client, asset.Url, limit, Resource.Package, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 progress("正在校验更新包…");
                 using (var sha = SHA256.Create())
                 {
                     string hash = BitConverter.ToString(sha.ComputeHash(archive)).Replace("-", "");
-                    if (archive.Length != asset.Size ||
+                    if ((asset.Size > 0 && archive.Length != asset.Size) ||
                         !string.Equals("sha256:" + hash, asset.Digest, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("更新包校验失败，请稍后重试。");
                 }
@@ -92,6 +127,94 @@ namespace DeskNotes
             }
         }
 
+        private static bool TryTag(string tag, out Version version)
+        {
+            version = null;
+            return !string.IsNullOrEmpty(tag) && tag.Length <= 33 && tag[0] == 'v' &&
+                Version.TryParse(tag.Substring(1), out version) && version.Build >= 0 &&
+                version.Revision < 0 && tag == "v" + version;
+        }
+
+        private static bool Redirect(int status)
+        {
+            return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        }
+
+        // Only read the redirect; never follow a URL supplied by the page.
+        private static Version WebVersion(HttpClient client, CancellationToken cancellation)
+        {
+            const string prefix = Releases + "tag/";
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+            using (var request = new HttpRequestMessage(HttpMethod.Get, Releases + "latest"))
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(8));
+                request.Headers.Accept.ParseAdd("text/html");
+                request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+                try
+                {
+                    using (var response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+                        timeout.Token).GetAwaiter().GetResult())
+                    {
+                        if (!Redirect((int)response.StatusCode)) return null;
+                        var location = response.Headers.Location;
+                        if (location == null || !location.IsAbsoluteUri ||
+                            !location.OriginalString.StartsWith(prefix, StringComparison.Ordinal)) return null;
+                        Version version;
+                        return TryTag(location.OriginalString.Substring(prefix.Length), out version) ? version : null;
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException || ex is WebException ||
+                    ex is IOException || ex is OperationCanceledException || ex is FormatException ||
+                    ex is TimeoutException)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    return null;
+                }
+            }
+        }
+
+        // The public release page loads the asset list separately. Accept a
+        // digest only when GitHub associates it with our exact ZIP in one row.
+        // On layout changes the API remains authoritative; never parse free text.
+        private static Asset WebAsset(HttpClient client, Version version, CancellationToken cancellation)
+        {
+            string tag = "v" + version;
+            string name = "DeskMemo-" + tag + "-Windows.zip";
+            string url = Releases + "download/" + tag + "/" + name;
+            try
+            {
+                byte[] bytes = Download(client, Releases + "expanded_assets/" + tag,
+                    MaxMetadata, Resource.WebAssets, cancellation);
+                string html = Encoding.UTF8.GetString(bytes);
+                var time = TimeSpan.FromMilliseconds(400);
+                var rows = Regex.Matches(html, @"<li\b[^>]*>(.*?)</li>", RegexOptions.Singleline, time);
+                var links = new Regex(@"<a\b[^>]*\shref=""" + Regex.Escape(new Uri(url).AbsolutePath) +
+                    @"""[^>]*>", RegexOptions.None, time);
+                string label = "aria-label=\"Copy to clipboard digest for " + name + "\"";
+                Asset result = null;
+                foreach (Match row in rows)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    string content = row.Groups[1].Value;
+                    if (!links.IsMatch(content)) continue;
+                    if (result != null || links.Matches(content).Count != 1 || content.Contains("<li")) return null;
+                    var controls = Regex.Matches(content, @"<clipboard-copy\s[^>]*>", RegexOptions.None, time);
+                    if (controls.Count != 1 || !controls[0].Value.Contains(" " + label)) return null;
+                    var hashes = Regex.Matches(controls[0].Value, @"\svalue=""(sha256:[a-fA-F0-9]{64})""",
+                        RegexOptions.None, time);
+                    if (hashes.Count != 1) return null;
+                    result = new Asset { Name = name, Url = url, Digest = hashes[0].Groups[1].Value };
+                }
+                return result;
+            }
+            catch (Exception ex) when (ex is InvalidDataException || ex is IOException ||
+                ex is TimeoutException || ex is RegexMatchTimeoutException)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return null;
+            }
+        }
+
         private static Version ReadRelease(byte[] json, out Asset asset)
         {
             Release release;
@@ -107,8 +230,7 @@ namespace DeskNotes
             }
             Version version;
             if (release == null || release.Draft || release.Preview ||
-                string.IsNullOrEmpty(release.Tag) || !Version.TryParse(release.Tag.Substring(1), out version) ||
-                version.Build < 0 || version.Revision >= 0 || release.Tag != "v" + version ||
+                !TryTag(release.Tag, out version) ||
                 release.Page != Releases + "tag/" + release.Tag)
                 throw new InvalidDataException("未取得有效的正式版本信息，请稍后重试。");
             string name = "DeskMemo-" + release.Tag + "-Windows.zip";
@@ -123,12 +245,40 @@ namespace DeskNotes
             return version;
         }
 
-        private static byte[] Download(HttpClient client, string url, int limit, bool package,
+        private static InvalidDataException AccessError(HttpResponseMessage response)
+        {
+            var headers = response.Headers;
+            IEnumerable<string> values;
+            bool limited = (int)response.StatusCode == 429 || headers.RetryAfter != null ||
+                (headers.TryGetValues("X-RateLimit-Remaining", out values) && values.FirstOrDefault() == "0");
+            if (!limited) return new InvalidDataException("更新请求被拒绝（403），请检查网络访问权限。");
+
+            var now = DateTimeOffset.UtcNow;
+            DateTimeOffset? retry = headers.RetryAfter?.Date;
+            TimeSpan? wait = headers.RetryAfter?.Delta;
+            if (wait.HasValue && wait.Value > TimeSpan.Zero && wait.Value <= TimeSpan.FromDays(1))
+                retry = now.Add(wait.Value);
+            long reset;
+            if (headers.TryGetValues("X-RateLimit-Reset", out values) &&
+                long.TryParse(values.FirstOrDefault(), out reset) &&
+                reset > now.ToUnixTimeSeconds() && reset <= now.AddDays(1).ToUnixTimeSeconds())
+            {
+                var time = DateTimeOffset.FromUnixTimeSeconds(reset);
+                if (!retry.HasValue || time > retry) retry = time;
+            }
+            string when = retry > now && retry <= now.AddDays(1) ?
+                "请在本机时间 " + retry.Value.ToLocalTime().ToString("MM-dd HH:mm:ss") + " 后重试。" :
+                "请稍后重试。";
+            return new InvalidDataException("更新服务暂时限制访问，" + when);
+        }
+
+        private static byte[] Download(HttpClient client, string url, int limit, Resource resource,
             CancellationToken cancellation)
         {
+            bool package = resource == Resource.Package;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
-                timeout.CancelAfter(TimeSpan.FromSeconds(package ? 90 : 20));
+                timeout.CancelAfter(TimeSpan.FromSeconds(package ? 90 : resource == Resource.Api ? 20 : 8));
                 var token = timeout.Token;
                 var uri = new Uri(url);
                 try
@@ -137,13 +287,13 @@ namespace DeskNotes
                     {
                         using (var request = new HttpRequestMessage(HttpMethod.Get, uri))
                         {
-                            request.Headers.Accept.ParseAdd(package ? "application/octet-stream" : "application/vnd.github+json");
+                            request.Headers.Accept.ParseAdd(package ? "application/octet-stream" :
+                                resource == Resource.WebAssets ? "text/html" : "application/vnd.github+json");
                             using (var response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                                 .GetAwaiter().GetResult())
                             {
                                 int status = (int)response.StatusCode;
-                                if (package && redirects < 3 && (status == 301 || status == 302 ||
-                                    status == 303 || status == 307 || status == 308))
+                                if (package && redirects < 3 && Redirect(status))
                                 {
                                     uri = response.Headers.Location;
                                     if (uri == null || !uri.IsAbsoluteUri || uri.Scheme != Uri.UriSchemeHttps ||
@@ -154,7 +304,7 @@ namespace DeskNotes
                                     continue;
                                 }
                                 if (status == 403 || status == 429)
-                                    throw new InvalidDataException("更新服务暂时限制访问，请稍后重试。");
+                                    throw AccessError(response);
                                 if (response.StatusCode != HttpStatusCode.OK || response.Content == null)
                                     throw new InvalidDataException("更新服务暂不可用（" + status + "），请稍后重试。");
                                 long? length = response.Content.Headers.ContentLength;
